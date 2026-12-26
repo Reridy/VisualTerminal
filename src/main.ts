@@ -1,0 +1,97 @@
+import "@xterm/xterm/css/xterm.css";
+import "./style.css";
+import { api, toAppError, type Host } from "./api";
+import { button, confirmDanger, el, notify } from "./dom";
+import { editHost } from "./host-form";
+import { TerminalTab } from "./terminal-tab";
+
+const $ = (id: string) => document.getElementById(id)!;
+
+let hosts: Host[] = [];
+const tabs: TerminalTab[] = [];
+let active: TerminalTab | undefined;
+
+function select(tab: TerminalTab | undefined) {
+  active = tab;
+  for (const t of tabs) t.setActive(t === tab);
+  $("empty").hidden = tabs.length > 0;
+}
+
+function openTerminal(host: Host) {
+  const tab = new TerminalTab(host, {
+    select,
+    currentHost: (id) => hosts.find((h) => h.id === id),
+    removed: (t) => {
+      const index = tabs.indexOf(t);
+      tabs.splice(index, 1);
+      select(t === active ? (tabs[index] ?? tabs[index - 1]) : active);
+    },
+  });
+  tabs.push(tab);
+  $("tabs").append(tab.tab);
+  $("panels").append(tab.panel);
+  select(tab);
+}
+
+async function edit(host?: Host) {
+  if (await editHost(host)) await refresh();
+}
+
+async function remove(host: Host) {
+  const ok = await confirmDanger(
+    `${host.name} 등록을 삭제할까요?`,
+    "이 앱에 저장된 접속 정보와 비밀번호만 지웁니다. 서버의 데이터는 그대로 남습니다.",
+    "삭제",
+  );
+  if (!ok) return;
+  try {
+    await api.deleteHost(host.id);
+  } catch (e) {
+    await notify("삭제하지 못했습니다", toAppError(e).message);
+  }
+  await refresh();
+}
+
+function hostItem(host: Host) {
+  const port = host.port === 22 ? "" : `:${host.port}`;
+  const main = el(
+    "button",
+    { type: "button", className: "host-main", title: "더블클릭하면 접속합니다" },
+    el("strong", {}, host.name),
+    el("span", {}, `${host.user}@${host.address}${port}`),
+  );
+  main.addEventListener("dblclick", () => openTerminal(host));
+  main.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      openTerminal(host);
+    }
+  });
+  return el(
+    "li",
+    {},
+    main,
+    el(
+      "div",
+      { className: "host-actions" },
+      button("접속", () => openTerminal(host), "connect"),
+      button("수정", () => void edit(host)),
+      button("삭제", () => void remove(host)),
+    ),
+  );
+}
+
+async function refresh() {
+  try {
+    hosts = await api.listHosts();
+    $("empty").textContent = hosts.length
+      ? "왼쪽에서 서버를 더블클릭하면 터미널이 열립니다."
+      : "왼쪽 아래 '서버 추가'를 눌러 첫 서버를 등록하세요.";
+  } catch (e) {
+    await notify("서버 목록을 불러오지 못했습니다", toAppError(e).message);
+  }
+  $("hosts").replaceChildren(...hosts.map(hostItem));
+}
+
+$("add-host").addEventListener("click", () => void edit());
+void refresh();
