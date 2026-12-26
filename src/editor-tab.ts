@@ -64,7 +64,9 @@ export class EditorTab extends DocumentTab {
       this.showMessage("");
       const denied = error.code === "denied" || error.code === "locked";
       this.body.replaceChildren(el("div", { className: "editor-empty" },
-        el("p", {}, denied ? "이 파일은 접속한 사용자의 권한으로 읽을 수 없습니다." : error.message),
+        el("p", {}, denied ? "이 파일은 접속한 사용자의 권한으로 읽을 수 없습니다."
+          : error.code === "lost" ? `${this.host.name}에 접속되어 있지 않습니다. 다시 접속한 뒤 시도하세요.`
+          : error.message),
         denied
           ? button("관리자 권한으로 열기", () => void this.load(true))
           : button("다시 시도", () => void this.load(admin))));

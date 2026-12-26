@@ -74,13 +74,33 @@ pub fn status(e: &SftpError) -> Option<StatusCode> {
     }
 }
 
+/// 요청하는 도중에 연결이 끊기면 라이브러리가 종류 구분 없이 이런 글자로만 알려준다.
+fn is_lost(e: &SftpError) -> bool {
+    match e {
+        SftpError::Status(s) => matches!(s.status_code, StatusCode::ConnectionLost | StatusCode::NoConnection),
+        SftpError::IO(_) => true,
+        SftpError::UnexpectedBehavior(m) => {
+            ["sender dropped", "session closed", "SendError", "RecvError"].iter().any(|s| m.contains(s))
+        }
+        _ => false,
+    }
+}
+
+/// 파일 내용을 주고받는 중의 오류. what은 "서버에 쓰지 못했습니다."처럼 그 밖의 경우에 보여줄 말이다.
+pub fn stream_error(what: &str, e: std::io::Error) -> AppError {
+    match e.get_ref().and_then(|e| e.downcast_ref::<SftpError>()) {
+        Some(inner) if is_lost(inner) => AppError::new("lost", "서버와의 연결이 끊어졌습니다."),
+        _ => failed(format!("{what} ({e})")),
+    }
+}
+
 pub fn explain(e: SftpError) -> AppError {
     let (code, message) = match status(&e) {
         Some(StatusCode::NoSuchFile) => ("missing", "파일이나 폴더가 없습니다. 목록을 새로 고쳐 주세요.".into()),
         Some(StatusCode::PermissionDenied) => {
             ("denied", "권한이 없습니다. 접속한 사용자가 이 위치를 읽거나 바꿀 수 없습니다.".into())
         }
-        Some(StatusCode::ConnectionLost | StatusCode::NoConnection) => ("lost", "서버와의 연결이 끊어졌습니다.".into()),
+        _ if is_lost(&e) => ("lost", "서버와의 연결이 끊어졌습니다.".into()),
         _ => match e {
             SftpError::Timeout => ("timeout", "서버가 응답하지 않습니다.".into()),
             e => ("failed", format!("서버가 요청을 처리하지 못했습니다. ({e})")),
@@ -123,7 +143,7 @@ pub async fn write_error(sftp: &SftpSession, path: &SftpString, e: std::io::Erro
         Ok(Some(fs)) if fs.blocks > 0 && fs.blocks_avail.saturating_mul(fs.fragment_size) < CHUNK as u64 => {
             AppError::new("full", "서버의 디스크가 가득 찼습니다.")
         }
-        _ => failed(format!("서버에 쓰지 못했습니다. ({e})")),
+        _ => stream_error("서버에 쓰지 못했습니다.", e),
     }
 }
 
@@ -188,7 +208,7 @@ pub async fn create_file(sftp: &SftpSession, dir: &str, name: &str) -> Result<()
     }
     let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
     let mut file = sftp.open_with_flags(path, flags).await.map_err(explain)?;
-    file.shutdown().await.map_err(|e| failed(format!("서버에 쓰지 못했습니다. ({e})")))
+    file.shutdown().await.map_err(|e| stream_error("서버에 쓰지 못했습니다.", e))
 }
 
 pub async fn rename(sftp: &SftpSession, dir: &str, from: &str, to: &str) -> Result<()> {
@@ -605,7 +625,7 @@ async fn download_item(
             drop(file);
             Err(match e {
                 CopyError::Cancelled(e) => e,
-                CopyError::Read(e) => failed(format!("서버에서 읽지 못했습니다. ({e})")),
+                CopyError::Read(e) => stream_error("서버에서 읽지 못했습니다.", e),
                 CopyError::Write(e) => local_error(e),
             })
         }
@@ -641,6 +661,14 @@ mod tests {
             assert_eq!(safe, local, "{remote:?}");
             assert_eq!(Path::new(&safe).components().count(), 1);
         }
+    }
+
+    #[test]
+    fn a_connection_lost_mid_request_is_recognised() {
+        let dropped = || SftpError::UnexpectedBehavior("sender dropped".into());
+        assert_eq!(explain(dropped()).code, "lost");
+        assert_eq!(stream_error("", dropped().into()).code, "lost");
+        assert_eq!(stream_error("", std::io::Error::other("x")).code, "failed");
     }
 
     #[test]

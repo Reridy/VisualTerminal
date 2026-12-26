@@ -9,7 +9,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{
     error::{AppError, Result},
-    files::{explain, failed, join, parent, status, write_error},
+    files::{explain, failed, join, parent, status, stream_error, write_error},
 };
 
 pub const MAX_TEXT: u64 = 5 << 20;
@@ -128,7 +128,7 @@ pub async fn read(sftp: &SftpSession, path: &SftpString, limit: u64) -> Result<O
     file.take(limit + 1)
         .read_to_end(&mut bytes)
         .await
-        .map_err(|e| failed(format!("서버에서 읽지 못했습니다. ({e})")))?;
+        .map_err(|e| stream_error("서버에서 읽지 못했습니다.", e))?;
     Ok((bytes.len() as u64 <= limit).then_some(bytes))
 }
 

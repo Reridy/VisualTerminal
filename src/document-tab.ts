@@ -55,14 +55,15 @@ export abstract class DocumentTab implements Tab {
 
   protected session() {
     const id = this.actions.session(this.host.id);
-    if (!id) {
-      throw { code: "lost", message: `${this.host.name}에 접속되어 있지 않습니다. 왼쪽에서 다시 접속한 뒤 이 탭에서 저장하세요. 고친 내용은 그대로 남아 있습니다.` };
-    }
+    if (!id) throw { code: "lost", message: "" };
     return id;
   }
 
   protected showError(e: unknown) {
-    this.message.textContent = toAppError(e).message;
+    const { code, message } = toAppError(e);
+    this.message.textContent = code === "lost"
+      ? `${this.host.name}에 접속되어 있지 않습니다. 다시 접속한 뒤 이 탭에서 저장하세요. 고친 내용은 그대로 남아 있습니다.`
+      : message;
     this.message.className = "error";
   }
 

@@ -240,7 +240,7 @@ try {
   const uid = Number(run("id", ["-u", USER]));
   for (const f of [".bashrc", ".hushlogin", "한글 파일.txt"]) chownSync(`${home}/${f}`, uid, uid);
   cleanAdminFiles();
-  writeFileSync("/etc/sudoers.d/vt-e2e", `# NOPASSWD 아님\n${USER} ALL=(ALL) ALL\n`, { mode: 0o440 });
+  writeFileSync("/etc/sudoers.d/vt-e2e", `${USER} ALL=(ALL) ALL\n`, { mode: 0o440 });
   writeFileSync(join(tmp, "authorized_keys"), Object.values(userKeys).map((k) => run("cat", [`${k}.pub`])).join(""));
   mkdirSync("/run/sshd", { recursive: true });
   await startSshd(hostKeys[0]);
@@ -903,7 +903,7 @@ try {
   });
 
   await test("편집 5: 문법이 틀린 sudoers는 막고, 문제 있는 fstab은 경고한다", async () => {
-    const sudoers = "/etc/sudoers.d/vt-e2e";
+    const sudoers = "/etc/sudoers";
     const before = [readFileSync(sudoers, "utf8"), readFileSync("/etc/fstab", "utf8")];
     await browse("/etc");
     await clickRow("fstab", 2);
@@ -916,18 +916,18 @@ try {
     await click("취소", "dialog");
     await click("fstab 탭 닫기");
     await click("저장하지 않고 닫기", "dialog");
-    await browse("/etc/sudoers.d");
-    await clickRow("vt-e2e", 2);
+    await browse("/etc");
+    await clickRow("sudoers", 2);
     await click("관리자 권한으로 열기");
-    await waitText(editor, "NOPASSWD");
+    await waitText(editor, "Defaults");
     await top();
     await write("broken ");
     await save();
     await click("저장", "dialog");
     await waitText(status, "문법이 틀려 저장하지 않았습니다");
     assert.deepEqual([readFileSync(sudoers, "utf8"), readFileSync("/etc/fstab", "utf8")], before);
-    assert.ok(!readdirSync("/etc/sudoers.d").some((n) => n.startsWith(".vt")));
-    await click("vt-e2e 탭 닫기");
+    assert.ok(!readdirSync("/etc").some((n) => n.startsWith(".vt")));
+    await click("sudoers 탭 닫기");
     await click("저장하지 않고 닫기", "dialog");
   });
 
