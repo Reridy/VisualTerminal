@@ -1,13 +1,14 @@
 {
   "name": "visual-terminal",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "tauri": "tauri",
-    "e2e": "node tests/e2e/run.mjs"
+    "e2e": "node tests/e2e/run.mjs",
+    "e2e:build": "node tests/e2e/build.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",

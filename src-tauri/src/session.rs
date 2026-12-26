@@ -1,11 +1,18 @@
 //! 열린 터미널 하나하나를 관리한다.
 
-use std::{collections::HashMap, sync::Mutex};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 use russh::{ChannelMsg, Disconnect};
+use russh_sftp::client::SftpSession;
 use serde::Serialize;
 use tauri::ipc::{Channel, InvokeResponseBody};
-use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+use tokio::sync::{
+    mpsc::{unbounded_channel, UnboundedSender},
+    OnceCell,
+};
 
 use crate::{
     error::{AppError, Result},
@@ -38,6 +45,9 @@ enum Control {
 struct Session {
     input: UnboundedSender<Input>,
     control: UnboundedSender<Control>,
+    handle: Arc<Handle>,
+    /// 파일 화면을 처음 열 때 만들고 접속이 끝날 때까지 함께 쓴다.
+    sftp: Arc<OnceCell<Arc<SftpSession>>>,
 }
 
 #[derive(Default)]
@@ -69,6 +79,57 @@ impl Sessions {
         }
     }
 
+    fn connection(&self, id: &str) -> Result<(Arc<Handle>, Arc<OnceCell<Arc<SftpSession>>>)> {
+        self.0
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|s| (s.handle.clone(), s.sftp.clone()))
+            .ok_or_else(|| AppError::new("lost", "서버와의 연결이 끊어졌습니다."))
+    }
+
+    pub async fn sftp(&self, id: &str) -> Result<Arc<SftpSession>> {
+        let (handle, cell) = self.connection(id)?;
+        let sftp = cell
+            .get_or_try_init(|| async {
+                let fail = |e: String| {
+                    AppError::new(
+                        "sftp",
+                        format!("이 서버에서 파일 기능을 열지 못했습니다. 서버의 SFTP 설정이 꺼져 있을 수 있습니다. ({e})"),
+                    )
+                };
+                let channel = handle.channel_open_session().await.map_err(|e| fail(e.to_string()))?;
+                channel.request_subsystem(true, "sftp").await.map_err(|e| fail(e.to_string()))?;
+                let sftp = SftpSession::new(channel.into_stream()).await.map_err(|e| fail(e.to_string()))?;
+                sftp.set_timeout(30);
+                Ok::<_, AppError>(Arc::new(sftp))
+            })
+            .await?;
+        Ok(sftp.clone())
+    }
+
+    /// 터미널과 별개로 명령 하나를 실행하고 성공할 때까지 기다린다.
+    pub async fn exec(&self, id: &str, command: &str) -> Result<()> {
+        let (handle, _) = self.connection(id)?;
+        let lost = |e: russh::Error| AppError::new("lost", format!("서버에서 명령을 실행하지 못했습니다. ({e})"));
+        let mut channel = handle.channel_open_session().await.map_err(lost)?;
+        channel.exec(true, command).await.map_err(lost)?;
+        let mut status = None;
+        let mut errors = Vec::new();
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                ChannelMsg::ExtendedData { data, .. } if errors.len() < 2000 => errors.extend_from_slice(&data),
+                ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
+                _ => {}
+            }
+        }
+        if status == Some(0) {
+            return Ok(());
+        }
+        let detail = String::from_utf8_lossy(&errors).trim().to_owned();
+        Err(AppError::new("command", format!("서버에서 명령이 실패했습니다. {detail}")))
+    }
+
     pub async fn open(
         &self,
         handle: Handle,
@@ -79,6 +140,7 @@ impl Sessions {
         let fail = |e: russh::Error| {
             AppError::new("shell", format!("로그인은 됐지만 터미널을 열지 못했습니다. ({e})"))
         };
+        let handle = Arc::new(handle);
         let channel = handle.channel_open_session().await.map_err(fail)?;
         channel.request_pty(false, "xterm-256color", cols, rows, 0, 0, &[]).await.map_err(fail)?;
         channel.request_shell(false).await.map_err(fail)?;
@@ -86,6 +148,7 @@ impl Sessions {
 
         let (input, mut input_rx) = unbounded_channel();
         let (control, mut control_rx) = unbounded_channel();
+        let connection = handle.clone();
 
         // 입력과 출력을 다른 작업으로 나눈다. 큰 붙여넣기로 쓰기가 막혀도 출력은 계속 읽힌다.
         tauri::async_runtime::spawn(async move {
@@ -123,11 +186,11 @@ impl Sessions {
                 }
             }
             let _ = on_closed.send(if exited { Closed::Exited } else { Closed::Lost });
-            let _ = handle.disconnect(Disconnect::ByApplication, "", "").await;
+            let _ = connection.disconnect(Disconnect::ByApplication, "", "").await;
         });
 
         let id = uuid::Uuid::new_v4().to_string();
-        self.0.lock().unwrap().insert(id.clone(), Session { input, control });
+        self.0.lock().unwrap().insert(id.clone(), Session { input, control, handle, sftp: Arc::default() });
         Ok(id)
     }
 }

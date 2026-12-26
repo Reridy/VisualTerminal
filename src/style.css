@@ -115,3 +115,61 @@ dt { color: var(--muted); }
 dd { margin: 0; }
 code { font-family: "Cascadia Mono", Consolas, monospace; font-size: 12.5px; overflow-wrap: anywhere; user-select: text; }
 .command { background: var(--bg); border-radius: 6px; padding: 8px 10px; }
+
+#manage-keys { margin: 0 12px 12px; }
+#update { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12.5px; }
+#update span { flex: 1; word-break: keep-all; }
+#update button { padding: 2px 9px; }
+#update.available { color: var(--text); }
+#update.available button { background: var(--accent); border-color: var(--accent); color: #1b1108; font-weight: 600; }
+select { font: inherit; color: inherit; width: 100%; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; }
+progress { width: 100%; accent-color: var(--accent); }
+fieldset { flex-wrap: wrap; row-gap: 4px; }
+.notes { white-space: pre-wrap; max-height: 200px; overflow-y: auto; }
+.status { margin: 0; color: var(--muted); font-size: 12.5px; word-break: keep-all; }
+.status:empty { display: none; }
+.keys, .failures { list-style: none; margin: 0; padding: 0; max-height: 260px; overflow-y: auto; display: grid; gap: 8px; }
+.keys li:not(.none) { display: grid; gap: 6px; padding: 10px; background: var(--raised); border-radius: 8px; }
+.keys li > div:first-child { display: grid; }
+.keys .row > :first-child { flex: none; }
+.keys .none { color: var(--muted); }
+.failures li { overflow-wrap: anywhere; }
+
+.tools { display: flex; gap: 6px; padding: 6px 10px; border-bottom: 1px solid var(--line); }
+.tools button { padding: 2px 10px; font-size: 12.5px; }
+.toggle[aria-pressed="true"] { border-color: var(--accent); }
+.workspace { flex: 1; min-height: 0; display: flex; }
+.workspace .screen { min-width: 160px; }
+.files { width: 46%; min-width: 300px; max-width: calc(100% - 180px); display: flex; flex-direction: column; min-height: 0; background: var(--side); }
+.files.dropping { outline: 2px dashed var(--accent); outline-offset: -4px; }
+.splitter { width: 6px; cursor: col-resize; background: var(--line); touch-action: none; }
+.splitter:hover { background: var(--accent); }
+.path { display: flex; gap: 4px; padding: 8px 8px 4px; }
+.path input { flex: 1; min-width: 0; padding: 3px 8px !important; }
+.square { padding: 3px 9px; }
+.file-tools { display: flex; flex-wrap: wrap; gap: 4px; padding: 4px 8px 8px; }
+.file-tools button { padding: 2px 9px; font-size: 12.5px; }
+.file-tools .choice { font-size: 12.5px; margin-left: 4px; }
+.list { flex: 1; min-height: 0; overflow: auto; border-block: 1px solid var(--line); background: var(--bg); }
+.list table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+.list th { position: sticky; top: 0; z-index: 1; background: var(--side); text-align: left; padding: 0; }
+.list th:nth-child(2) { width: 76px; }
+.list th:nth-child(3) { width: 142px; }
+.list th button { width: 100%; text-align: left; background: none; border: 0; border-radius: 0; color: var(--muted); font-size: 12.5px; padding: 5px 8px; }
+.list th button::after { content: " " attr(data-order); }
+.list td { padding: 0 8px; white-space: nowrap; color: var(--muted); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.list td:first-child { padding: 0; }
+.list tr:hover td { background: var(--side); }
+.list tr.selected td { background: #3d3026; }
+.name { display: block; width: 100%; text-align: left; background: none; border: 0; border-radius: 0; color: var(--text); font-size: 14px; padding: 4px 8px; overflow: hidden; text-overflow: ellipsis; }
+.name::before { content: ""; display: inline-block; width: 15px; height: 11px; margin-right: 8px; border-radius: 2px; vertical-align: -1px; }
+.name.dir::before { background: var(--accent); clip-path: polygon(0 0, 40% 0, 52% 20%, 100% 20%, 100% 100%, 0 100%); }
+.name.file::before { border: 1px solid var(--muted); width: 10px; height: 13px; margin: 0 11px 0 2px; }
+.name.link { font-style: italic; }
+.files > .status { padding: 4px 10px; }
+.transfers { max-height: 132px; overflow-y: auto; }
+.transfer { display: grid; grid-template-columns: minmax(0, 1fr) 90px auto; align-items: center; gap: 8px; padding: 3px 10px; font-size: 12.5px; }
+.transfer span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.transfer button { padding: 1px 8px; grid-column: 3; }
+.shown-command { display: grid; padding: 6px 10px; border-top: 1px solid var(--line); }
+.shown-command code { max-height: 60px; overflow-y: auto; }

@@ -1,9 +1,12 @@
 import "@xterm/xterm/css/xterm.css";
 import "./style.css";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { api, toAppError, type Host } from "./api";
 import { button, confirmDanger, el, notify } from "./dom";
 import { editHost } from "./host-form";
+import { manageKeys } from "./keys";
 import { TerminalTab } from "./terminal-tab";
+import { startUpdates } from "./update";
 
 const $ = (id: string) => document.getElementById(id)!;
 
@@ -93,5 +96,14 @@ async function refresh() {
   $("hosts").replaceChildren(...hosts.map(hostItem));
 }
 
+// 끌어다 놓은 파일의 실제 경로는 브라우저 이벤트가 아니라 Tauri 이벤트로만 받을 수 있다.
+void getCurrentWebview().onDragDropEvent(({ payload }) => {
+  const busy = document.querySelector("dialog") !== null;
+  active?.highlightDrop(!busy && (payload.type === "enter" || payload.type === "over"));
+  if (payload.type === "drop" && !busy && payload.paths.length) active?.dropFiles(payload.paths);
+});
+
+$("manage-keys").addEventListener("click", () => void manageKeys());
+startUpdates($("update"), () => tabs.some((t) => t.connected));
 $("add-host").addEventListener("click", () => void edit());
 void refresh();

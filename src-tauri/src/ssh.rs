@@ -17,9 +17,11 @@ use russh::{
     MethodKind, MethodSet, Preferred,
 };
 use tokio::net::{lookup_host, TcpStream};
+use zeroize::Zeroizing;
 
 use crate::{
     error::{AppError, HostKeyInfo, Result},
+    keys::{is_encrypted, Keys},
     store::{AuthKind, Host},
 };
 
@@ -61,18 +63,23 @@ pub enum Credential {
 }
 
 impl Credential {
-    pub fn prepare(host: &Host, secret: Option<&str>) -> Result<Self> {
+    pub fn prepare(host: &Host, secret: Option<&str>, stored: &Keys) -> Result<Self> {
         match host.auth {
             AuthKind::Password => secret
                 .map(|s| Self::Password(s.to_owned()))
                 .ok_or_else(|| AppError::new("password_required", "비밀번호를 입력해 주세요.")),
-            AuthKind::Key => load_key(&host.key_path, secret).map(|k| Self::Key(Arc::new(k))),
+            AuthKind::Key => Self::key(&read_key_file(&host.key_path)?, secret),
+            AuthKind::Stored => Self::key(&stored.open(&host.key_id)?, secret),
         }
+    }
+
+    fn key(text: &str, passphrase: Option<&str>) -> Result<Self> {
+        decode_key(text, passphrase).map(|k| Self::Key(Arc::new(k)))
     }
 }
 
-fn load_key(path: &str, passphrase: Option<&str>) -> Result<PrivateKey> {
-    let text = std::fs::read_to_string(path).map_err(|e| {
+fn read_key_file(path: &str) -> Result<Zeroizing<String>> {
+    let text = std::fs::read_to_string(path).map(Zeroizing::new).map_err(|e| {
         let why = match e.kind() {
             ErrorKind::NotFound => "파일이 없습니다",
             ErrorKind::PermissionDenied => "읽을 권한이 없습니다",
@@ -87,19 +94,18 @@ fn load_key(path: &str, passphrase: Option<&str>) -> Result<PrivateKey> {
             "선택한 파일은 공개 키입니다. 이름 끝에 .pub이 없는 개인 키를 선택해 주세요.",
         ));
     }
-    // 암호 없이 먼저 열어 본다. 실패 원인이 '암호 필요'인지 '파일 문제'인지 구분하기 위해서다.
-    match keys::decode_secret_key(&text, None) {
-        Ok(key) if !key.is_encrypted() => return Ok(key),
-        Ok(_) | Err(keys::Error::KeyIsEncrypted) => {}
-        Err(_) if text.contains("ENCRYPTED") || text.starts_with("PuTTY-User-Key-File") => {}
-        Err(e) => {
-            return Err(AppError::new("key_file", format!("SSH 키 형식을 읽을 수 없습니다. ({e})")))
-        }
+    Ok(text)
+}
+
+fn decode_key(text: &str, passphrase: Option<&str>) -> Result<PrivateKey> {
+    if !is_encrypted(text) {
+        return keys::decode_secret_key(text, None)
+            .map_err(|e| AppError::new("key_file", format!("SSH 키 형식을 읽을 수 없습니다. ({e})")));
     }
     let Some(passphrase) = passphrase else {
         return Err(AppError::new("passphrase_required", "이 SSH 키에는 암호가 걸려 있습니다."));
     };
-    keys::decode_secret_key(&text, Some(passphrase))
+    keys::decode_secret_key(text, Some(passphrase))
         .map_err(|_| AppError::new("passphrase_wrong", "SSH 키의 암호가 맞지 않습니다."))
 }
 

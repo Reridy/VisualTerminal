@@ -4,8 +4,8 @@ Ubuntu/Debian 서버에 SSH로 접속하고, 화면으로 편하게 다루기 �
 기능 범위와 진행 상황은 [SPEC.md](SPEC.md)에 있다.
 
 ## 설치
-1. GitHub의 **Actions** 탭에서 가장 최근에 성공한 `build` 실행을 연다.
-2. 아래쪽 **Artifacts**의 `VisualTerminal-windows`를 내려받아 압축을 풀고 설치 파일을 실행한다.
+[Releases](https://github.com/Reridy/VisualTerminal/releases/latest)에서 `-setup.exe` 파일을 내려받아 실행한다.
+다음 버전부터는 앱 왼쪽 아래의 **업데이트** 버튼으로 설치한다.
 
 코드 서명이 없어서 Windows SmartScreen 경고가 뜰 수 있다.
 
@@ -24,6 +24,20 @@ npm run tauri dev
 `vt-e2e`라는 시험용 사용자를 만들고 지우므로 CI나 버려도 되는 환경에서만 실행한다.
 
 ```bash
-npx tauri build --debug --no-bundle
+npm run e2e:build
 sudo -E env "PATH=$PATH" xvfb-run -a npm run e2e
 ```
+
+## 배포
+1. `src-tauri/tauri.conf.json`의 버전을 올리고 `CHANGELOG.md`에 같은 버전 항목을 쓴다.
+2. `main`에 합치면 GitHub Actions가 시험, 빌드, 서명, 배포를 한다. 이미 배포한 버전이면 건너뛴다.
+
+처음 한 번은 서명 키를 등록해야 한다. 저장소 Settings → Secrets and variables → Actions에서 설정한다.
+
+| 종류 | 이름 | 값 |
+|---|---|---|
+| Secret | `TAURI_SIGNING_PRIVATE_KEY` | 개인 키 파일의 내용 |
+| Secret | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | 개인 키의 암호 |
+| Variable | `TAURI_UPDATER_PUBKEY` | `.pub` 파일의 내용 |
+
+개인 키를 잃어버리면 설치된 앱에 더는 업데이트를 보낼 수 없으므로 따로 백업한다.
