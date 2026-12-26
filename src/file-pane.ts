@@ -37,7 +37,7 @@ export class FilePane {
   private readonly command = el("code");
   private readonly transfers = el("div", { className: "transfers" });
   private readonly showHidden = el("input", { type: "checkbox", name: "showHidden" });
-  private readonly needOne: HTMLButtonElement;
+  private readonly needOne: HTMLButtonElement[];
   private readonly needAny: HTMLButtonElement[];
   private readonly headers: Record<SortKey, HTMLButtonElement>;
 
@@ -50,7 +50,7 @@ export class FilePane {
   /** 늦게 온 이전 폴더의 응답이 지금 화면을 덮지 않게 한다. */
   private request = 0;
 
-  constructor() {
+  constructor(private readonly openFile: (path: string) => void) {
     this.message.setAttribute("role", "status");
     this.pathInput.setAttribute("aria-label", "현재 폴더");
     const pathForm = el("form", { className: "path" },
@@ -65,7 +65,10 @@ export class FilePane {
       void this.go(this.pathInput.value);
     });
 
-    this.needOne = button("이름 변경", () => void this.rename());
+    this.needOne = [
+      button("열기", () => this.openSelected()),
+      button("이름 변경", () => void this.rename()),
+    ];
     this.needAny = [
       button("다운로드", () => void this.download()),
       button("삭제", () => void this.remove()),
@@ -75,11 +78,13 @@ export class FilePane {
       this.render();
     });
     const toolbar = el("div", { className: "file-tools" },
+      this.needOne[0],
       button("파일 올리기", () => void this.pickUpload(false)),
       button("폴더 올리기", () => void this.pickUpload(true)),
       this.needAny[0],
+      button("새 파일", () => void this.makeFile()),
       button("새 폴더", () => void this.makeDir()),
-      this.needOne,
+      this.needOne[1],
       this.needAny[1],
       el("label", { className: "choice" }, this.showHidden, "숨김 파일"),
     );
@@ -211,17 +216,25 @@ export class FilePane {
       }
       this.updateSelection();
     });
-    const openEntry = () => {
-      if (entry.isDir) void this.go(join(this.path, entry.name));
-    };
-    row.addEventListener("dblclick", openEntry);
+    row.addEventListener("dblclick", () => this.openEntry(entry));
     name.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && entry.isDir) {
+      if (e.key === "Enter") {
         e.preventDefault();
-        openEntry();
+        this.openEntry(entry);
       }
     });
     return row;
+  }
+
+  private openEntry(entry: FileEntry) {
+    const path = join(this.path, entry.name);
+    if (entry.isDir) void this.go(path);
+    else this.openFile(path);
+  }
+
+  private openSelected() {
+    const entry = this.entries.find((e) => this.selected.has(e.name));
+    if (entry) this.openEntry(entry);
   }
 
   private updateSelection() {
@@ -234,7 +247,7 @@ export class FilePane {
   }
 
   private updateButtons() {
-    this.needOne.disabled = this.selected.size !== 1;
+    for (const b of this.needOne) b.disabled = this.selected.size !== 1;
     for (const b of this.needAny) b.disabled = this.selected.size === 0;
   }
 
@@ -249,6 +262,19 @@ export class FilePane {
         return true;
       },
     });
+  }
+
+  private async makeFile() {
+    const { sessionId, path } = this;
+    if (!sessionId) return;
+    let created = "";
+    const done = await this.askName("새 파일", "만들고 열기", "", async (name) => {
+      await api.createFile(sessionId, path, name);
+      created = name.trim();
+    });
+    if (!done) return;
+    await this.afterChange(path, `touch ${paths(path, [created])}`);
+    this.openFile(join(path, created));
   }
 
   private async makeDir() {

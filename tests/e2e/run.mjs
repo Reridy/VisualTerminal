@@ -173,6 +173,7 @@ const sha = (path) => createHash("sha256").update(readFileSync(path)).digest("he
 async function clickRow(name, times = 1) {
   const el = await until(`'${name}' 파일`, () =>
     js("return [...document.querySelectorAll(arguments[0] + ' tbody tr')].find(r => r.dataset.name === arguments[1])?.querySelector('button') ?? null", files, name));
+  await js("arguments[0].scrollIntoView({ block: 'center' })", el);
   const mouse = { type: "pointer", id: "mouse", actions: [
     { type: "pointerMove", origin: el, x: 0, y: 0 },
     ...Array(times).fill([{ type: "pointerDown", button: 0 }, { type: "pointerUp", button: 0 }]).flat(),
@@ -194,7 +195,10 @@ const waitTransfer = async (part, timeout = 30000) => {
 
 // ---------- 시험 ----------
 const results = [];
+// E2E_ONLY=편집 처럼 주면 이름이 맞는 시험만 한다. 앞선 시험에 기대지 않는 묶음(편집)에만 쓸 수 있다.
+const only = process.env.E2E_ONLY;
 async function test(name, fn) {
+  if (only && !name.includes(only)) return;
   const start = Date.now();
   try {
     await fn();
@@ -207,6 +211,12 @@ async function test(name, fn) {
     // 다음 시험이 열린 창이나 탭의 영향을 받지 않게 앱을 새로 띄운다.
     await closeApp().catch(() => {});
     await openApp();
+  }
+}
+
+function cleanAdminFiles() {
+  for (const path of ["/etc/vt-e2e", "/etc/sudoers.d/vt-e2e", "/var/backups/visualterminal/etc/vt-e2e"]) {
+    rmSync(path, { recursive: true, force: true });
   }
 }
 
@@ -229,6 +239,8 @@ try {
   writeFileSync(`${home}/한글 파일.txt`, "안녕하세요\n");
   const uid = Number(run("id", ["-u", USER]));
   for (const f of [".bashrc", ".hushlogin", "한글 파일.txt"]) chownSync(`${home}/${f}`, uid, uid);
+  cleanAdminFiles();
+  writeFileSync("/etc/sudoers.d/vt-e2e", `${USER} ALL=(ALL) ALL\n`, { mode: 0o440 });
   writeFileSync(join(tmp, "authorized_keys"), Object.values(userKeys).map((k) => run("cat", [`${k}.pub`])).join(""));
   mkdirSync("/run/sshd", { recursive: true });
   await startSshd(hostKeys[0]);
@@ -243,9 +255,14 @@ try {
   mkdirSync(downloads);
   writeFileSync(join(pc, ".config/user-dirs.dirs"), 'XDG_DOWNLOAD_DIR="$HOME/Downloads"\n');
 
+  // 'PC에 설치된 프로그램' 대신, 어떤 파일을 열었는지만 적는다.
+  const bin = join(tmp, "bin");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "xdg-open"), `#!/bin/sh\necho "$1" >> ${tmp}/opened\n`, { mode: 0o755 });
+
   driver = spawn("WebKitWebDriver", [`--port=${DRIVER_PORT}`], {
     stdio: "ignore",
-    env: { ...process.env, HOME: pc, XDG_CONFIG_HOME: join(pc, ".config"), XDG_DATA_HOME: join(tmp, "data"), WEBKIT_DISABLE_COMPOSITING_MODE: "1", TAURI_AUTOMATION: "true", TAURI_WEBVIEW_AUTOMATION: "true" },
+    env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, HOME: pc, XDG_CONFIG_HOME: join(pc, ".config"), XDG_DATA_HOME: join(tmp, "data"), WEBKIT_DISABLE_COMPOSITING_MODE: "1", TAURI_AUTOMATION: "true", TAURI_WEBVIEW_AUTOMATION: "true" },
   });
   await until("WebDriver", () => wd("GET", "/status"));
   await openApp();
@@ -733,6 +750,243 @@ try {
     await closeTab(true);
   });
 
+  // ---------- 조각 4 ----------
+  const editor = ".panel:not([hidden]) .cm-content";
+  const status = ".panel:not([hidden]) [role=status]";
+  const write = async (value) => s("POST", `/element/${await until("편집기", () => find(editor))}/value`, { text: value });
+  const key = async (...held) => s("POST", "/actions", { actions: [{ type: "key", id: "kb", actions: [
+    ...held.map((value) => ({ type: "keyDown", value })), ...held.toReversed().map((value) => ({ type: "keyUp", value })),
+  ] }] });
+  const CTRL = "\uE009", HOME = "\uE011";
+  const top = async () => { await until("편집기", () => find(editor)); await js("document.querySelector(arguments[0]).focus()", editor); await key(CTRL, HOME); };
+  const save = () => key(CTRL, "s");
+  const toFiles = () => js("[...document.querySelectorAll('.tab:not(.document) .tab-name')].pop().click()");
+  const etc = "/etc/vt-e2e";
+  /** 앞 시험이 실패해 앱을 새로 띄웠으면 다시 접속한다. */
+  const browse = async (path) => {
+    if (await js("return !document.querySelector('.tab')")) {
+      await hostButton("편집 서버", "접속");
+      await waitScreen("$");
+    } else await toFiles();
+    await goTo(path);
+  };
+  /** 창의 닫기 단추를 눌렀을 때 Tauri가 보내는 것과 같은 이벤트 */
+  const closeWindow = () => js("window.__TAURI_INTERNALS__.invoke('plugin:event|emit', { event: 'tauri://close-requested' })");
+  const openedFiles = () => (existsSync(`${tmp}/opened`) ? readFileSync(`${tmp}/opened`, "utf8").trim().split("\n") : []);
+
+  await test("편집 1: 더블클릭으로 열어 한글을 고치고, 권한과 형식을 지키며 저장한다", async () => {
+    asUser("mkdir -p ~/docs && cd ~/docs && printf '# 제목\\n둘째 줄\\n' > memo.md && chmod 640 memo.md && ln -s memo.md link.md");
+    writeFileSync(`${home}/docs/win.txt`, Buffer.concat([Buffer.from("a\r\n"), Buffer.from([0xc7, 0xd1, 0xb1, 0xdb]), Buffer.from("\r\n")]));
+    chownSync(`${home}/docs/win.txt`, uid, uid);
+    await addHost({ name: "편집 서버", key: userKeys.plain });
+    await hostButton("편집 서버", "접속");
+    if (only) await click("지문 저장하고 접속", "dialog");
+    await waitScreen("$");
+    await goTo(`${home}/docs`);
+    await clickRow("link.md", 2);
+    await waitText(editor, "둘째 줄");
+    await top();
+    await write("새 줄 가나다\uE007");
+    await waitText(".panel:not([hidden]) .editor-info", "저장 안 됨");
+    await shot("10-editor");
+    await save();
+    await waitText(status, "저장됨");
+    assert.equal(readFileSync(`${home}/docs/memo.md`, "utf8"), "새 줄 가나다\n# 제목\n둘째 줄\n");
+    assert.equal(statSync(`${home}/docs/memo.md`).mode & 0o777, 0o640);
+    assert.ok(lstatSync(`${home}/docs/link.md`).isSymbolicLink());
+    await closeTab(false);
+    await clickRow("win.txt", 2);
+    await waitText(editor, "한글");
+    await waitText(".panel:not([hidden]) .editor-info", "EUC-KR · CRLF");
+    await top();
+    await write("b");
+    await click("저장");
+    await waitText(status, "저장됨");
+    assert.deepEqual([...readFileSync(`${home}/docs/win.txt`)], [...Buffer.from("ba\r\n"), 0xc7, 0xd1, 0xb1, 0xdb, 13, 10]);
+    await closeTab(false);
+    assert.deepEqual(readdirSync(`${home}/docs`).filter((n) => n.startsWith(".vt")), []);
+  });
+
+  await test("편집 2: 그사이 바뀐 파일은 덮어쓰기 전에 묻고, 저장하지 않은 내용은 지켜 준다", async () => {
+    await browse(`${home}/docs`);
+    await click("새 파일", files);
+    await type("dialog [name=fileName]", "new.txt");
+    await click("만들고 열기", "dialog");
+    await write("mine");
+    asUser("echo theirs > ~/docs/new.txt");
+    await save();
+    await waitText("dialog", "서버의 파일이 바뀌었습니다");
+    await shot("10-conflict");
+    await click("취소", "dialog");
+    assert.equal(readFileSync(`${home}/docs/new.txt`, "utf8"), "theirs\n");
+    // 접속이 끊겨도 내용이 남고, 다시 접속하면 저장된다.
+    run("pkill", ["-KILL", "-u", USER, "sshd"]);
+    await save();
+    await waitText(status, "접속되어 있지 않습니다");
+    await toFiles();
+    await click("다시 접속");
+    await until("접속됨", () => js("return document.querySelector('.tab.active').dataset.state === 'connected'"));
+    await js("document.querySelector('.tab.document .tab-name').click()");
+    await save();
+    await click("내 내용으로 덮어쓰기", "dialog");
+    await waitText(status, "저장됨");
+    assert.equal(readFileSync(`${home}/docs/new.txt`, "utf8"), "mine");
+    await write("!");
+    await closeWindow();
+    await waitText("dialog", "new.txt: 앱을 닫으면");
+    await click("취소", "dialog");
+    await click("new.txt 탭 닫기");
+    await waitText("dialog", "저장하지 않고 닫을까요");
+    await click("취소", "dialog");
+    await waitText(editor, "mine");
+    await click("new.txt 탭 닫기");
+    await click("저장하지 않고 닫기", "dialog");
+    await until("닫힘", () => js("return !document.querySelector('.tab.document')"));
+  });
+
+  await test("편집 3: 글자 파일이 아니면 열지 않는다", async () => {
+    asUser("cd ~/docs && head -c 100 /dev/zero > zero.dat && head -c 6000000 /dev/zero | tr '\\\\0' a > big.log && mkfifo -m 600 p.txt");
+    await browse(`${home}/docs`);
+    for (const [name, message] of [["zero.dat", "글자 파일이 아니거나"], ["big.log", "5 MB보다 큰"], ["p.txt", "일반 파일이 아니라서"]]) {
+      await toFiles();
+      await clickRow(name, 2);
+      await waitText(".panel:not([hidden]) .editor-empty", message);
+      await closeTab(false);
+    }
+  });
+
+  await test("편집 4: 관리자 파일은 비밀번호를 확인하고, 백업한 뒤 저장한다", async () => {
+    mkdirSync(etc);
+    writeFileSync(`${etc}/app.conf`, "port=1\n");
+    writeFileSync(`${etc}/secret.conf`, "token=가\n", { mode: 0o600 });
+    chownSync(`${etc}/app.conf`, 0, uid);
+    chmodSync(`${etc}/app.conf`, 0o640);
+    await browse(etc);
+    await clickRow("app.conf", 2);
+    await waitText(editor, "port=1");
+    await top();
+    await write("# ");
+    await save();
+    await type("dialog [name=sudo]", "틀림");
+    await click("저장", "dialog");
+    await waitText("dialog .error", "sudo 비밀번호가 맞지 않습니다");
+    assert.equal(readFileSync(`${etc}/app.conf`, "utf8"), "port=1\n");
+    await shot("10-admin");
+    await type("dialog [name=sudo]", PASSWORD);
+    await click("저장", "dialog");
+    await waitText(status, "원본 백업: /var/backups/visualterminal/etc/vt-e2e/app.conf.");
+    await shot("10-admin-saved");
+    assert.equal(readFileSync(`${etc}/app.conf`, "utf8"), "# port=1\n");
+    const saved = statSync(`${etc}/app.conf`);
+    assert.deepEqual([saved.uid, saved.gid, saved.mode & 0o777], [0, uid, 0o640]);
+    const backups = `/var/backups/visualterminal${etc}`;
+    assert.equal(readFileSync(`${backups}/${readdirSync(backups)[0]}`, "utf8"), "port=1\n");
+    assert.equal(statSync("/var/backups/visualterminal").mode & 0o777, 0o700);
+    await closeTab(false);
+    // 15분 안에는 비밀번호를 다시 묻지 않고, 저장은 매번 확인받는다.
+    await clickRow("secret.conf", 2);
+    await click("관리자 권한으로 열기");
+    await waitText(editor, "token=가");
+    writeFileSync(`${etc}/secret.conf`, "token=other\n");
+    await top();
+    await write("x");
+    await save();
+    await waitText("dialog", "관리자 권한으로 저장할까요");
+    assert.equal(await js("return document.querySelector('dialog [name=sudo]')"), null);
+    await click("저장", "dialog");
+    await waitText("dialog", "서버의 파일이 바뀌었습니다");
+    await click("내 내용으로 덮어쓰기", "dialog");
+    await waitText(status, "저장됨");
+    assert.equal(readFileSync(`${etc}/secret.conf`, "utf8"), "xtoken=가\n");
+    assert.deepEqual(readdirSync(etc).sort(), ["app.conf", "secret.conf"]);
+    await closeTab(false);
+  });
+
+  await test("편집 5: 문법이 틀린 sudoers는 막고, 문제 있는 fstab은 경고한다", async () => {
+    const sudoers = "/etc/sudoers";
+    const before = [readFileSync(sudoers, "utf8"), readFileSync("/etc/fstab", "utf8")];
+    await browse("/etc");
+    await clickRow("fstab", 2);
+    await top();
+    await write("broken line here\uE007");
+    await save();
+    await click("저장", "dialog");
+    await waitText("dialog", "설정에 문제가 있습니다");
+    await shot("10-check");
+    await click("취소", "dialog");
+    await click("fstab 탭 닫기");
+    await click("저장하지 않고 닫기", "dialog");
+    await browse("/etc");
+    await clickRow("sudoers", 2);
+    await click("관리자 권한으로 열기");
+    await waitText(editor, "Defaults");
+    await top();
+    await write("broken ");
+    await save();
+    await click("저장", "dialog");
+    await waitText(status, "문법이 틀려 저장하지 않았습니다");
+    assert.deepEqual([readFileSync(sudoers, "utf8"), readFileSync("/etc/fstab", "utf8")], before);
+    assert.ok(!readdirSync("/etc").some((n) => n.startsWith(".vt")));
+    await click("sudoers 탭 닫기");
+    await click("저장하지 않고 닫기", "dialog");
+  });
+
+  await test("편집 6: 비밀번호 없이 sudo를 쓰는 서버에서도 파일에 다른 글자가 섞이지 않는다", async () => {
+    writeFileSync("/etc/sudoers.d/vt-e2e", `${USER} ALL=(ALL) NOPASSWD: ALL\n`);
+    await browse(etc);
+    await closeTab(true);
+    await browse(etc);
+    await clickRow("app.conf", 2);
+    await waitText(editor, "port=1");
+    await top();
+    await write("ok ");
+    await save();
+    await waitText("dialog", "비워 두세요");
+    await click("저장", "dialog");
+    await waitText(status, "저장됨");
+    assert.equal(readFileSync(`${etc}/app.conf`, "utf8"), "ok # port=1\n");
+    await closeTab(false);
+  });
+
+  await test("편집 7: 문서는 PC 프로그램으로 열고, 저장하면 서버에 올라간다", async () => {
+    asUser("cd ~/docs && echo v1 > 보고서.docx && ln -s /bin/true run.docx");
+    await browse(`${home}/docs`);
+    await clickRow("보고서.docx", 2);
+    const local = await until("프로그램 실행", () => openedFiles()[0]);
+    assert.equal(readFileSync(local, "utf8"), "v1\n");
+    writeFileSync(local, "v2 저장");
+    await waitText(status, "서버에 저장됨");
+    await shot("10-external");
+    assert.equal(readFileSync(`${home}/docs/보고서.docx`, "utf8"), "v2 저장");
+    asUser("echo other-version > ~/docs/보고서.docx");
+    writeFileSync(local, "v3");
+    await waitText("dialog", "서버의 파일이 바뀌었습니다");
+    await click("취소", "dialog");
+    assert.equal(readFileSync(`${home}/docs/보고서.docx`, "utf8"), "other-version\n");
+    await click("지금 올리기");
+    await click("내 내용으로 덮어쓰기", "dialog");
+    await waitText(status, "서버에 저장됨");
+    assert.equal(readFileSync(`${home}/docs/보고서.docx`, "utf8"), "v3");
+    await click("편집 끝내기");
+    await waitText("dialog", "편집을 끝낼까요");
+    await click("편집 끝내기", "dialog");
+    await until("PC의 사본 삭제", () => !existsSync(local));
+    // 문서처럼 보이는 링크로 다른 종류의 파일을 실행시키지 못한다.
+    await clickRow("run.docx", 2);
+    await waitText(status, "바로 열지 않습니다");
+    assert.equal(openedFiles().length, 1);
+    await closeTab(false);
+    await click("편집 서버 탭 닫기");
+    await click("접속 끊기", "dialog");
+  });
+
+  await test("편집 8: 저장할 것이 없으면 창이 바로 닫힌다", async () => {
+    await closeWindow().catch(() => {});
+    await until("앱 종료", async () => { try { await find("body"); return false; } catch { return true; } });
+    await closeApp().catch(() => {});
+    await openApp();
+  });
+
   await test("기준 4: 지문이 바뀐 서버는 막고, 이전 지문을 지워야만 다시 접속된다", async () => {
     await startSshd(hostKeys[1]);
     await hostButton("Ed25519 키", "접속");
@@ -757,6 +1011,7 @@ try {
   try { run("pkill", ["-KILL", "-u", USER]); } catch {}
   try { run("userdel", ["-rf", USER], { stdio: "ignore" }); } catch {}
   rmSync(`/run/screen/S-${USER}`, { recursive: true, force: true });
+  cleanAdminFiles();
   rmSync(tmp, { recursive: true, force: true });
 }
 const failed = results.filter((ok) => !ok).length;

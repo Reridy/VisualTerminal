@@ -1,7 +1,10 @@
 // 배포판에서 검은 콘솔 창이 함께 뜨지 않게 한다.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod admin;
+mod document;
 mod error;
+mod external;
 mod files;
 mod keys;
 mod screen;
@@ -27,7 +30,9 @@ use tauri::{
 };
 use zeroize::Zeroizing;
 
+use document::{Document, Encoding, LineEnd};
 use error::{AppError, Result};
+use external::Externals;
 use files::{Control, Direction, Listing, Outcome, Progress};
 use keys::{KeyInfo, Keys};
 use session::{Closed, Sessions};
@@ -196,6 +201,129 @@ async fn make_dir(sessions: State<'_, Sessions>, session_id: String, dir: String
 }
 
 #[tauri::command]
+async fn create_file(sessions: State<'_, Sessions>, session_id: String, dir: String, name: String) -> Result<()> {
+    files::create_file(&*sessions.sftp(&session_id).await?, &dir, &name).await
+}
+
+/// admin이면 sudo로 읽는다. 비밀번호를 아직 확인하지 않았으면 locked 오류를 돌려준다.
+#[tauri::command]
+async fn open_document(
+    sessions: State<'_, Sessions>,
+    session_id: String,
+    path: String,
+    admin: bool,
+) -> Result<Document> {
+    let server = sessions.lease(&session_id)?;
+    let sftp = sessions.sftp(&session_id).await?;
+    let path = document::resolve(&sftp, &path).await?;
+    let shown = String::from_utf8_lossy(path.as_bytes()).into_owned();
+    let bytes = if admin {
+        admin::read(&server, &shown).await?
+    } else {
+        document::read(&sftp, &path, document::MAX_TEXT).await?.ok_or_else(document::too_big)?
+    };
+    Document::decode(shown, &bytes)
+}
+
+#[derive(Serialize)]
+struct Saved {
+    version: String,
+    /// 관리자 권한으로 저장했을 때 원본을 백업한 위치
+    backup: Option<String>,
+}
+
+/// version은 열었을 때의 값이다. 없으면 그사이 바뀌었어도 덮어쓴다.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn save_document(
+    sessions: State<'_, Sessions>,
+    session_id: String,
+    path: String,
+    text: String,
+    encoding: Encoding,
+    line_end: LineEnd,
+    version: Option<String>,
+    admin: bool,
+    skip_check: bool,
+) -> Result<Saved> {
+    let server = sessions.lease(&session_id)?;
+    let bytes = document::encode(&text, encoding, line_end)?;
+    if bytes.len() as u64 > document::MAX_TEXT {
+        return Err(document::too_big());
+    }
+    let backup = if admin {
+        Some(admin::write(&server, &path, &bytes, version.as_deref(), skip_check).await?)
+    } else {
+        let sftp = sessions.sftp(&session_id).await?;
+        let path = path.as_str().into();
+        if let Some(version) = version {
+            let now = document::read(&sftp, &path, document::MAX_TEXT).await?;
+            if now.is_none_or(|bytes| document::version(&bytes) != version) {
+                return Err(document::changed());
+            }
+        }
+        document::replace(&sftp, &path, &bytes).await?;
+        None
+    };
+    Ok(Saved { version: document::version(&bytes), backup })
+}
+
+#[tauri::command]
+fn admin_unlocked(sessions: State<Sessions>, session_id: String) -> Result<bool> {
+    Ok(sessions.lease(&session_id)?.admin().is_some())
+}
+
+#[tauri::command]
+async fn unlock_admin(sessions: State<'_, Sessions>, session_id: String, password: String) -> Result<()> {
+    admin::unlock(&sessions.lease(&session_id)?, Zeroizing::new(password)).await
+}
+
+#[tauri::command]
+fn opens_outside(name: String) -> bool {
+    external::supports(&name)
+}
+
+fn external_dir(app: &AppHandle) -> Result<PathBuf> {
+    let dir = app.path().app_local_data_dir().map_err(|e| AppError::storage("임시 폴더를 찾지 못했습니다.", e))?;
+    Ok(dir.join("open"))
+}
+
+#[tauri::command]
+async fn open_external(
+    app: AppHandle,
+    sessions: State<'_, Sessions>,
+    externals: State<'_, Externals>,
+    session_id: String,
+    path: String,
+    on_change: Channel<()>,
+) -> Result<String> {
+    let _lease = sessions.lease(&session_id)?;
+    externals.open(&*sessions.sftp(&session_id).await?, &path, &external_dir(&app)?, on_change).await
+}
+
+#[tauri::command]
+async fn sync_external(
+    sessions: State<'_, Sessions>,
+    externals: State<'_, Externals>,
+    session_id: String,
+    id: String,
+    overwrite: bool,
+) -> Result<bool> {
+    let _lease = sessions.lease(&session_id)?;
+    externals.sync(&*sessions.sftp(&session_id).await?, &id, overwrite).await
+}
+
+#[tauri::command]
+fn show_external(externals: State<Externals>, id: String) -> Result<()> {
+    externals.show(&id)
+}
+
+#[tauri::command]
+fn close_external(externals: State<Externals>, id: String) {
+    externals.close(&id);
+}
+
+#[tauri::command]
 async fn rename_file(
     sessions: State<'_, Sessions>,
     session_id: String,
@@ -330,6 +458,8 @@ fn main() {
             app.manage(Transfers::default());
             app.manage(update::Pending::default());
             app.manage(Sessions::default());
+            app.manage(Externals::default());
+            external::purge(&external_dir(app.handle()).map_err(|e| e.message)?);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -353,7 +483,17 @@ fn main() {
             install_key,
             list_files,
             make_dir,
+            create_file,
             rename_file,
+            open_document,
+            save_document,
+            admin_unlocked,
+            unlock_admin,
+            opens_outside,
+            open_external,
+            sync_external,
+            show_external,
+            close_external,
             delete_files,
             list_screens,
             create_screen,

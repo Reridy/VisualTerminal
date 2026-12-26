@@ -1,6 +1,7 @@
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import { api, toAppError, type AppError, type Host, type Screen, type TerminalHandlers } from "./api";
+import type { Tab } from "./document-tab";
 import { button, confirmDanger, el, notify, showDialog } from "./dom";
 import { FilePane } from "./file-pane";
 import { installKey } from "./keys";
@@ -14,11 +15,13 @@ const STATE_TEXT: Record<State, string> = {
   closed: "연결 끊김",
 };
 
-export class TerminalTab {
+export class TerminalTab implements Tab {
+  /** 터미널 작업은 저장할 내용이 아니라서 창을 닫을 때 따로 묻지 않는다. */
+  readonly unsaved = null;
   readonly tab: HTMLElement;
   readonly panel: HTMLElement;
   private readonly tabButton: HTMLButtonElement;
-  private readonly files = new FilePane();
+  private readonly files: FilePane;
   private readonly screens: ScreenPane;
   private readonly toggles: { button: HTMLButtonElement; pane: HTMLElement }[];
   private readonly tools: HTMLElement;
@@ -51,6 +54,7 @@ export class TerminalTab {
       currentHost: (id: string) => Host | undefined;
       /** screen 세션을 새 탭으로 열거나, 이미 열린 탭이 있으면 그 탭으로 간다. */
       openScreen: (host: Host, screen: Screen, from: string) => void;
+      openFile: (host: Host, path: string) => void;
     },
     /** 있으면 셸 대신 이 screen 세션을 여는 탭이다. */
     readonly screen?: Screen,
@@ -66,6 +70,7 @@ export class TerminalTab {
 
     const terminal = el("div", { className: "screen" });
     this.banner.setAttribute("role", "status");
+    this.files = new FilePane((path) => actions.openFile(this.host, path));
     this.screens = new ScreenPane(
       (chosen, from) => actions.openScreen(this.host, chosen, from),
       (text) => {
@@ -121,6 +126,10 @@ export class TerminalTab {
 
   get hostId() {
     return this.host.id;
+  }
+
+  get session() {
+    return this.sessionId;
   }
 
   get connected() {

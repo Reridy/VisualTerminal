@@ -67,20 +67,40 @@ pub enum Direction {
     Download,
 }
 
-fn status(e: &SftpError) -> Option<StatusCode> {
+pub fn status(e: &SftpError) -> Option<StatusCode> {
     match e {
         SftpError::Status(s) => Some(s.status_code),
         _ => None,
     }
 }
 
-fn explain(e: SftpError) -> AppError {
+/// 요청하는 도중에 연결이 끊기면 라이브러리가 종류 구분 없이 이런 글자로만 알려준다.
+fn is_lost(e: &SftpError) -> bool {
+    match e {
+        SftpError::Status(s) => matches!(s.status_code, StatusCode::ConnectionLost | StatusCode::NoConnection),
+        SftpError::IO(_) => true,
+        SftpError::UnexpectedBehavior(m) => {
+            ["sender dropped", "session closed", "SendError", "RecvError"].iter().any(|s| m.contains(s))
+        }
+        _ => false,
+    }
+}
+
+/// 파일 내용을 주고받는 중의 오류. what은 "서버에 쓰지 못했습니다."처럼 그 밖의 경우에 보여줄 말이다.
+pub fn stream_error(what: &str, e: std::io::Error) -> AppError {
+    match e.get_ref().and_then(|e| e.downcast_ref::<SftpError>()) {
+        Some(inner) if is_lost(inner) => AppError::new("lost", "서버와의 연결이 끊어졌습니다."),
+        _ => failed(format!("{what} ({e})")),
+    }
+}
+
+pub fn explain(e: SftpError) -> AppError {
     let (code, message) = match status(&e) {
         Some(StatusCode::NoSuchFile) => ("missing", "파일이나 폴더가 없습니다. 목록을 새로 고쳐 주세요.".into()),
         Some(StatusCode::PermissionDenied) => {
             ("denied", "권한이 없습니다. 접속한 사용자가 이 위치를 읽거나 바꿀 수 없습니다.".into())
         }
-        Some(StatusCode::ConnectionLost | StatusCode::NoConnection) => ("lost", "서버와의 연결이 끊어졌습니다.".into()),
+        _ if is_lost(&e) => ("lost", "서버와의 연결이 끊어졌습니다.".into()),
         _ => match e {
             SftpError::Timeout => ("timeout", "서버가 응답하지 않습니다.".into()),
             e => ("failed", format!("서버가 요청을 처리하지 못했습니다. ({e})")),
@@ -89,11 +109,11 @@ fn explain(e: SftpError) -> AppError {
     AppError::new(code, message)
 }
 
-fn failed(message: impl Into<String>) -> AppError {
+pub fn failed(message: impl Into<String>) -> AppError {
     AppError::new("failed", message)
 }
 
-fn local_error(e: std::io::Error) -> AppError {
+pub fn local_error(e: std::io::Error) -> AppError {
     use std::io::ErrorKind::*;
     match e.kind() {
         StorageFull => AppError::new("full", "내 PC의 디스크가 가득 찼습니다."),
@@ -103,13 +123,28 @@ fn local_error(e: std::io::Error) -> AppError {
     }
 }
 
-fn join(dir: &SftpString, name: &[u8]) -> SftpString {
+pub fn join(dir: &SftpString, name: &[u8]) -> SftpString {
     let mut path = dir.as_bytes().to_vec();
     if !path.ends_with(b"/") {
         path.push(b'/');
     }
     path.extend_from_slice(name);
     path.into()
+}
+
+pub fn parent(path: &SftpString) -> SftpString {
+    let slash = path.as_bytes().iter().rposition(|b| *b == b'/').unwrap_or(0);
+    path.as_bytes()[..=slash].to_vec().into()
+}
+
+/// SFTP는 디스크가 가득 찬 것을 그냥 '실패'로만 알려준다. 남은 공간으로 판단한다.
+pub async fn write_error(sftp: &SftpSession, path: &SftpString, e: std::io::Error) -> AppError {
+    match sftp.fs_info(&parent(path)).await {
+        Ok(Some(fs)) if fs.blocks > 0 && fs.blocks_avail.saturating_mul(fs.fragment_size) < CHUNK as u64 => {
+            AppError::new("full", "서버의 디스크가 가득 찼습니다.")
+        }
+        _ => stream_error("서버에 쓰지 못했습니다.", e),
+    }
 }
 
 /// 화면이 준 이름은 한 단계 이름이어야 한다.
@@ -166,6 +201,16 @@ pub async fn make_dir(sftp: &SftpSession, dir: &str, name: &str) -> Result<()> {
     sftp.create_dir(path).await.map_err(explain)
 }
 
+pub async fn create_file(sftp: &SftpSession, dir: &str, name: &str) -> Result<()> {
+    let path = join(&dir.into(), check_name(name)?.as_bytes());
+    if lstat(sftp, &path).await?.is_some() {
+        return Err(AppError::new("exists", "같은 이름의 파일이나 폴더가 이미 있습니다."));
+    }
+    let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
+    let mut file = sftp.open_with_flags(path, flags).await.map_err(explain)?;
+    file.shutdown().await.map_err(|e| stream_error("서버에 쓰지 못했습니다.", e))
+}
+
 pub async fn rename(sftp: &SftpSession, dir: &str, from: &str, to: &str) -> Result<()> {
     let dir = dir.into();
     let to = join(&dir, check_name(to)?.as_bytes());
@@ -217,7 +262,7 @@ async fn delete_one(sftp: &SftpSession, path: SftpString) -> Result<usize> {
 
 /// 서버가 준 이름을 내 PC에서 안전한 파일 이름으로 바꾼다.
 /// 악의적인 서버가 `..\..\`나 `C:` 같은 이름으로 다른 폴더에 쓰지 못하게 한다.
-fn local_name(name: &[u8]) -> String {
+pub fn local_name(name: &[u8]) -> String {
     let mut safe: String = String::from_utf8_lossy(name)
         .chars()
         .map(|c| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { '_' } else { c })
@@ -443,9 +488,7 @@ async fn upload_item(
     }
 
     let mut source = tokio::fs::File::open(&item.from).await.map_err(local_error)?;
-    let slash = target.as_bytes().iter().rposition(|b| *b == b'/').unwrap_or(0);
-    let parent: SftpString = target.as_bytes()[..=slash].to_vec().into();
-    let part = join(&parent, format!(".vt-{}.part", uuid::Uuid::new_v4().simple()).as_bytes());
+    let part = join(&parent(&target), format!(".vt-{}.part", uuid::Uuid::new_v4().simple()).as_bytes());
     // 비공개 파일을 바꾸는 중에 남이 임시 파일을 읽지 못하게, 다 쓴 뒤에 원래 권한을 준다.
     let private = FileAttributes { permissions: Some(0o600), ..FileAttributes::empty() };
     let attributes = if existing.is_some() { private } else { FileAttributes::empty() };
@@ -457,16 +500,7 @@ async fn upload_item(
             Ok(()) => {}
             Err(CopyError::Cancelled(e)) => return Err(e),
             Err(CopyError::Read(e)) => return Err(local_error(e)),
-            Err(CopyError::Write(e)) => {
-                // SFTP는 디스크가 가득 찬 것을 그냥 '실패'로만 알려준다. 남은 공간으로 판단한다.
-                let full = matches!(sftp.fs_info(&parent).await, Ok(Some(fs))
-                    if fs.blocks > 0 && fs.blocks_avail.saturating_mul(fs.fragment_size) < CHUNK as u64);
-                return Err(if full {
-                    AppError::new("full", "서버의 디스크가 가득 찼습니다.")
-                } else {
-                    failed(format!("서버에 쓰지 못했습니다. ({e})"))
-                });
-            }
+            Err(CopyError::Write(e)) => return Err(write_error(sftp, &target, e).await),
         }
         let Some(old) = &existing else {
             // 그사이 같은 이름이 생겼으면 서버가 거절한다.
@@ -591,7 +625,7 @@ async fn download_item(
             drop(file);
             Err(match e {
                 CopyError::Cancelled(e) => e,
-                CopyError::Read(e) => failed(format!("서버에서 읽지 못했습니다. ({e})")),
+                CopyError::Read(e) => stream_error("서버에서 읽지 못했습니다.", e),
                 CopyError::Write(e) => local_error(e),
             })
         }
@@ -627,6 +661,14 @@ mod tests {
             assert_eq!(safe, local, "{remote:?}");
             assert_eq!(Path::new(&safe).components().count(), 1);
         }
+    }
+
+    #[test]
+    fn a_connection_lost_mid_request_is_recognised() {
+        let dropped = || SftpError::UnexpectedBehavior("sender dropped".into());
+        assert_eq!(explain(dropped()).code, "lost");
+        assert_eq!(stream_error("", dropped().into()).code, "lost");
+        assert_eq!(stream_error("", std::io::Error::other("x")).code, "failed");
     }
 
     #[test]

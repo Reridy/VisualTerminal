@@ -1,8 +1,12 @@
 import "@xterm/xterm/css/xterm.css";
 import "./style.css";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api, toAppError, type Host, type Screen } from "./api";
+import { DocumentTab, opensOutside, type Tab } from "./document-tab";
 import { button, confirmDanger, el, notify } from "./dom";
+import { EditorTab } from "./editor-tab";
+import { ExternalTab } from "./external-tab";
 import { editHost } from "./host-form";
 import { manageKeys } from "./keys";
 import { TerminalTab } from "./terminal-tab";
@@ -11,17 +15,19 @@ import { startUpdates } from "./update";
 const $ = (id: string) => document.getElementById(id)!;
 
 let hosts: Host[] = [];
-const tabs: TerminalTab[] = [];
-let active: TerminalTab | undefined;
+const tabs: Tab[] = [];
+let active: Tab | undefined;
 
-function select(tab: TerminalTab | undefined) {
+const terminals = () => tabs.filter((t) => t instanceof TerminalTab);
+
+function select(tab: Tab | undefined) {
   active = tab;
   for (const t of tabs) t.setActive(t === tab);
   $("empty").hidden = tabs.length > 0;
 }
 
 function openScreen(host: Host, screen: Screen, from: string) {
-  const open = tabs.find((t) => t.connected && t.hostId === host.id && t.screen?.id === screen.id);
+  const open = terminals().find((t) => t.connected && t.hostId === host.id && t.screen?.id === screen.id);
   if (open) select(open);
   else openTerminal(host, screen, from);
 }
@@ -29,19 +35,38 @@ function openScreen(host: Host, screen: Screen, from: string) {
 function openTerminal(host: Host, screen?: Screen, from?: string) {
   const actions = {
     select,
+    removed,
     openScreen,
+    openFile: (from: Host, path: string) => void openDocument(from, path),
     currentHost: (id: string) => hosts.find((h) => h.id === id),
-    removed: (t: TerminalTab) => {
-      const index = tabs.indexOf(t);
-      tabs.splice(index, 1);
-      select(t === active ? (tabs[index] ?? tabs[index - 1]) : active);
-    },
   };
-  const tab = new TerminalTab(host, actions, screen, from);
+  add(new TerminalTab(host, actions, screen, from));
+}
+
+function add(tab: Tab) {
   tabs.push(tab);
   $("tabs").append(tab.tab);
   $("panels").append(tab.panel);
   select(tab);
+  tab.tab.scrollIntoView();
+}
+
+function removed(tab: Tab) {
+  const index = tabs.indexOf(tab);
+  tabs.splice(index, 1);
+  select(tab === active ? (tabs[index] ?? tabs[index - 1]) : active);
+}
+
+async function openDocument(host: Host, path: string) {
+  const outside = await opensOutside(path);
+  const open = tabs.find((t) => t instanceof DocumentTab && t.host.id === host.id && t.path === path);
+  if (open) return select(open);
+  const actions = {
+    select,
+    removed,
+    session: (id: string) => terminals().find((t) => t.hostId === id && t.connected)?.session ?? null,
+  };
+  add(outside ? new ExternalTab(host, path, actions) : new EditorTab(host, path, actions));
 }
 
 async function edit(host?: Host) {
@@ -107,11 +132,30 @@ async function refresh() {
 // 끌어다 놓은 파일의 실제 경로는 브라우저 이벤트가 아니라 Tauri 이벤트로만 받을 수 있다.
 void getCurrentWebview().onDragDropEvent(({ payload }) => {
   const busy = document.querySelector("dialog") !== null;
-  active?.highlightDrop(!busy && (payload.type === "enter" || payload.type === "over"));
-  if (payload.type === "drop" && !busy && payload.paths.length) active?.dropFiles(payload.paths);
+  if (!(active instanceof TerminalTab)) return;
+  active.highlightDrop(!busy && (payload.type === "enter" || payload.type === "over"));
+  if (payload.type === "drop" && !busy && payload.paths.length) active.dropFiles(payload.paths);
 });
 
 $("manage-keys").addEventListener("click", () => void manageKeys());
-startUpdates($("update"), () => tabs.some((t) => t.connected));
+const unsaved = () => tabs.map((t) => t.unsaved).filter((name) => name !== null);
+
+let closing = false;
+void getCurrentWindow().onCloseRequested(async (event) => {
+  const names = unsaved();
+  if (!names.length) return;
+  event.preventDefault();
+  if (closing) return;
+  closing = true;
+  const ok = await confirmDanger(
+    "편집 중인 문서가 있습니다",
+    `${names.join(", ")}: 앱을 닫으면 저장하지 않은 내용이 사라지고, PC 프로그램에서 저장해도 서버에 올라가지 않습니다.`,
+    "앱 닫기",
+  );
+  closing = false;
+  if (ok) await getCurrentWindow().destroy();
+});
+
+startUpdates($("update"), () => terminals().some((t) => t.connected), unsaved);
 $("add-host").addEventListener("click", () => void edit());
 void refresh();

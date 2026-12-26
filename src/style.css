@@ -186,3 +186,20 @@ fieldset { flex-wrap: wrap; row-gap: 4px; }
 .screens [data-state="dead"] small { color: var(--danger); }
 .hints { margin-top: auto; padding-top: 10px; border-top: 1px solid var(--line); font-size: 12.5px; }
 .hints dt { white-space: nowrap; }
+
+.tab.document::before { border-radius: 2px; background: none; border: 1px solid var(--muted); height: 11px; }
+.tab.document.unsaved::before { background: var(--accent); border-color: var(--accent); }
+.document-panel .tools { align-items: center; }
+.document-panel .tools span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; user-select: text; }
+.document-panel .tools .error { white-space: normal; }
+.editor { flex: 1; min-height: 0; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); }
+.editor .cm-editor { height: 100%; background: var(--bg); }
+.editor .cm-editor.cm-focused { outline: none; }
+.editor .cm-scroller { font: 14px/1.5 "Cascadia Mono", Consolas, "D2Coding", "Malgun Gothic", "Noto Sans Mono CJK KR", monospace; }
+.editor .cm-gutters { background: var(--bg); }
+.editor .cm-search input:not([type="checkbox"]) { width: auto; }
+.editor-info { display: flex; gap: 14px; align-items: baseline; padding: 4px 12px; border-top: 1px solid var(--line); background: var(--side); }
+.editor-info code { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.editor-empty { margin: auto; padding: 24px; max-width: 520px; display: grid; gap: 12px; justify-items: start; word-break: keep-all; }
+.editor-empty :is(h2, p) { margin: 0; overflow-wrap: anywhere; }
+.command.notes { white-space: pre-wrap; }
