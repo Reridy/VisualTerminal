@@ -137,6 +137,14 @@ void getCurrentWebview().onDragDropEvent(({ payload }) => {
   if (payload.type === "drop" && !busy && payload.paths.length) active.dropFiles(payload.paths);
 });
 
+// 웹 화면의 새로 고침은 접속과 저장하지 않은 문서를 모두 없앤다.
+window.addEventListener("keydown", (e) => {
+  if (e.key === "F5" || (e.ctrlKey && e.code === "KeyR")) e.preventDefault();
+});
+window.addEventListener("contextmenu", (e) => {
+  if (!(e.target as Element).closest("input, textarea, [contenteditable=true], code, .xterm")) e.preventDefault();
+});
+
 $("manage-keys").addEventListener("click", () => void manageKeys());
 const unsaved = () => tabs.map((t) => t.unsaved).filter((name) => name !== null);
 

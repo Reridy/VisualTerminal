@@ -54,6 +54,28 @@ export interface RemoteDocument {
   version: string;
 }
 
+export type Policy = "overwrite" | "keepBoth" | "skip";
+
+export interface Properties {
+  mode: number;
+  owner: string;
+  group: string;
+  size: number;
+  modified: number;
+  kind: string;
+  /** 접속한 사용자가 권한을 바꿀 수 있다. */
+  mine: boolean;
+  target: string | null;
+}
+
+export interface Trashed {
+  id: string;
+  path: string;
+  deleted: string;
+  isDir: boolean;
+  size: number;
+}
+
 export type Direction = "upload" | "download";
 export type Progress = { done: number; total: number; name: string };
 
@@ -136,6 +158,31 @@ export const api = {
     onProgress: (p: Progress) => void,
   ) => invoke<Outcome>("transfer", { ...args, onProgress: new Channel<Progress>(onProgress) }),
   cancelTransfer: (transferId: string) => invoke<void>("cancel_transfer", { transferId }),
+
+  pasteFiles: (
+    args: {
+      sessionId: string;
+      transferId: string;
+      from: string;
+      names: string[];
+      to: string;
+      moving: boolean;
+      policy: Policy;
+    },
+    onProgress: (p: Progress) => void,
+  ) => invoke<Outcome>("paste_files", { ...args, onProgress: new Channel<Progress>(onProgress) }),
+  searchFiles: (sessionId: string, dir: string, query: string) =>
+    invoke<{ entries: FileEntry[]; partial: boolean }>("search_files", { sessionId, dir, query }),
+  fileProperties: (sessionId: string, path: string) =>
+    invoke<Properties>("file_properties", { sessionId, path }),
+  folderSize: (sessionId: string, path: string) => invoke<number | null>("folder_size", { sessionId, path }),
+  setFileMode: (sessionId: string, path: string, mode: number) =>
+    invoke<void>("set_file_mode", { sessionId, path, mode }),
+  trashFiles: (sessionId: string, dir: string, names: string[], now: string) =>
+    invoke<Outcome>("trash_files", { sessionId, dir, names, now }),
+  listTrash: (sessionId: string) => invoke<Trashed[]>("list_trash", { sessionId }),
+  restoreTrash: (sessionId: string, ids: string[]) => invoke<Outcome>("restore_trash", { sessionId, ids }),
+  eraseTrash: (sessionId: string, ids: string[]) => invoke<Outcome>("erase_trash", { sessionId, ids }),
 
   openDocument: (sessionId: string, path: string, admin: boolean) =>
     invoke<RemoteDocument>("open_document", { sessionId, path, admin }),

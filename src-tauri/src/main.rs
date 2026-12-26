@@ -7,11 +7,13 @@ mod error;
 mod external;
 mod files;
 mod keys;
+mod ops;
 mod screen;
 mod secrets;
 mod session;
 mod ssh;
 mod store;
+mod trash;
 mod update;
 
 use std::{
@@ -383,6 +385,18 @@ async fn attach_screen(
 #[derive(Default)]
 struct Transfers(Mutex<HashMap<String, Arc<AtomicBool>>>);
 
+impl Transfers {
+    fn start(&self, id: &str) -> Arc<AtomicBool> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.0.lock().unwrap().insert(id.to_owned(), cancel.clone());
+        cancel
+    }
+
+    fn finish(&self, id: &str) {
+        self.0.lock().unwrap().remove(id);
+    }
+}
+
 fn download_dir(app: &AppHandle) -> Result<PathBuf> {
     let dir = app
         .path()
@@ -420,8 +434,7 @@ async fn transfer(
     overwrite: bool,
     on_progress: Channel<Progress>,
 ) -> Result<Outcome> {
-    let cancel = Arc::new(AtomicBool::new(false));
-    transfers.0.lock().unwrap().insert(transfer_id.clone(), cancel.clone());
+    let cancel = transfers.start(&transfer_id);
     let report = move |p| drop(on_progress.send(p));
     let result = async {
         let sftp = sessions.sftp(&session_id).await?;
@@ -436,8 +449,83 @@ async fn transfer(
         }
     }
     .await;
-    transfers.0.lock().unwrap().remove(&transfer_id);
+    transfers.finish(&transfer_id);
     result
+}
+
+/// 서버 안에서 복사하거나 옮긴다.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn paste_files(
+    sessions: State<'_, Sessions>,
+    transfers: State<'_, Transfers>,
+    session_id: String,
+    transfer_id: String,
+    from: String,
+    names: Vec<String>,
+    to: String,
+    moving: bool,
+    policy: ops::Policy,
+    on_progress: Channel<Progress>,
+) -> Result<Outcome> {
+    let server = sessions.lease(&session_id)?;
+    let sftp = sessions.sftp(&session_id).await?;
+    let cancel = transfers.start(&transfer_id);
+    let job = ops::Paste { from: &from, names: &names, to: &to, moving, policy };
+    let result = ops::paste(&server, &sftp, job, &cancel, |p| drop(on_progress.send(p))).await;
+    transfers.finish(&transfer_id);
+    result
+}
+
+#[tauri::command]
+async fn search_files(
+    sessions: State<'_, Sessions>,
+    session_id: String,
+    dir: String,
+    query: String,
+) -> Result<ops::Found> {
+    ops::search(&sessions.lease(&session_id)?, &dir, &query).await
+}
+
+#[tauri::command]
+async fn file_properties(sessions: State<'_, Sessions>, session_id: String, path: String) -> Result<ops::Properties> {
+    ops::properties(&sessions.lease(&session_id)?, &path).await
+}
+
+#[tauri::command]
+async fn folder_size(sessions: State<'_, Sessions>, session_id: String, path: String) -> Result<Option<u64>> {
+    ops::folder_size(&sessions.lease(&session_id)?, &path).await
+}
+
+#[tauri::command]
+async fn set_file_mode(sessions: State<'_, Sessions>, session_id: String, path: String, mode: u32) -> Result<()> {
+    ops::set_mode(&*sessions.sftp(&session_id).await?, &path, mode).await
+}
+
+#[tauri::command]
+async fn trash_files(
+    sessions: State<'_, Sessions>,
+    session_id: String,
+    dir: String,
+    names: Vec<String>,
+    now: String,
+) -> Result<Outcome> {
+    trash::put(&*sessions.sftp(&session_id).await?, &dir, &names, &now).await
+}
+
+#[tauri::command]
+async fn list_trash(sessions: State<'_, Sessions>, session_id: String) -> Result<Vec<trash::Trashed>> {
+    trash::list(&*sessions.sftp(&session_id).await?).await
+}
+
+#[tauri::command]
+async fn restore_trash(sessions: State<'_, Sessions>, session_id: String, ids: Vec<String>) -> Result<Outcome> {
+    trash::restore(&*sessions.sftp(&session_id).await?, &ids).await
+}
+
+#[tauri::command]
+async fn erase_trash(sessions: State<'_, Sessions>, session_id: String, ids: Vec<String>) -> Result<Outcome> {
+    trash::erase(&*sessions.sftp(&session_id).await?, &ids).await
 }
 
 #[tauri::command]
@@ -503,6 +591,15 @@ fn main() {
             transfer_conflicts,
             transfer,
             cancel_transfer,
+            paste_files,
+            search_files,
+            file_properties,
+            folder_size,
+            set_file_mode,
+            trash_files,
+            list_trash,
+            restore_trash,
+            erase_trash,
             update::check_update,
             update::install_update,
         ])

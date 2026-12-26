@@ -203,3 +203,30 @@ fieldset { flex-wrap: wrap; row-gap: 4px; }
 .editor-empty { margin: auto; padding: 24px; max-width: 520px; display: grid; gap: 12px; justify-items: start; word-break: keep-all; }
 .editor-empty :is(h2, p) { margin: 0; overflow-wrap: anywhere; }
 .command.notes { white-space: pre-wrap; }
+
+.search { display: flex; gap: 4px; padding: 0 8px 4px; }
+.search input { flex: 1; min-width: 0; padding: 2px 8px !important; font-size: 12.5px; }
+.search button { padding: 2px 9px; font-size: 12.5px; }
+.list:focus-visible { outline-offset: -2px; }
+.list tr.cut { opacity: 0.5; }
+.list tr.drop-target td, button.drop-target { background: var(--line); }
+.drop-target { outline: 2px solid var(--accent); outline-offset: -2px; }
+.drag-label { position: fixed; inset: 0 auto auto 0; z-index: 10; pointer-events: none; padding: 4px 10px; background: var(--raised); border: 1px solid var(--accent); border-radius: 6px; font-size: 12.5px; }
+.menu { inset: auto; margin: 0; padding: 4px; min-width: 210px; background: var(--raised); color: var(--text); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 8px 24px rgb(0 0 0 / 0.45); }
+.menu button { display: flex; justify-content: space-between; gap: 24px; width: 100%; padding: 5px 10px; background: none; border: 0; border-radius: 5px; text-align: left; }
+.menu button:is(:hover, :focus):enabled { background: var(--line); outline: none; }
+.menu kbd { font: inherit; font-size: 12.5px; color: var(--muted); }
+.menu hr { margin: 4px 6px; border: 0; border-top: 1px solid var(--line); }
+.modes { border-collapse: collapse; }
+.modes :is(th, td) { padding: 4px 8px; text-align: center; font-weight: 400; border-top: 1px solid var(--line); }
+.modes th:first-child { text-align: left; }
+.modes thead th { border: 0; color: var(--muted); font-size: 12.5px; }
+dialog dd { overflow-wrap: anywhere; }
+dialog:has(.trash) { width: min(720px, calc(100vw - 32px)); }
+.trash { height: min(360px, 50vh); }
+.trash th { padding: 5px 8px !important; font-weight: 400; color: var(--muted); font-size: 12.5px; }
+.trash th:nth-child(2) { width: 38%; }
+.trash td { overflow: hidden; text-overflow: ellipsis; }
+.trash td:first-child { padding: 0 8px; }
+.trash .name { min-width: 0; }
+.trash td .choice { min-width: 0; }

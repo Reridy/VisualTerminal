@@ -3,13 +3,13 @@
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
 };
 
-use russh::{ChannelMsg, Disconnect};
+use russh::{ChannelMsg, Disconnect, Sig};
 use russh_sftp::client::SftpSession;
 use serde::Serialize;
 use tauri::ipc::{Channel, InvokeResponseBody};
@@ -88,6 +88,18 @@ impl Lease {
 
     /// 표준 입력을 주고 명령을 실행한다. 출력이 max를 넘으면 뒤를 버린다.
     pub async fn run(&self, command: &str, stdin: &[u8], max: usize) -> Result<RawOutput> {
+        self.run_with(command, stdin, max, Some(EXEC_TIMEOUT), None).await
+    }
+
+    /// cancel이 켜지면 서버의 명령에 종료 신호를 보내고, 뒷정리를 마칠 때까지 잠시 기다린다.
+    pub async fn run_with(
+        &self,
+        command: &str,
+        stdin: &[u8],
+        max: usize,
+        timeout: Option<Duration>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<RawOutput> {
         let lost = |e: russh::Error| AppError::new("lost", format!("서버에서 명령을 실행하지 못했습니다. ({e})"));
         let run = async {
             let channel = self.0.handle.channel_open_session().await.map_err(lost)?;
@@ -114,13 +126,25 @@ impl Lease {
                 }
                 RawOutput { status, stdout, stderr: String::from_utf8_lossy(&stderr).into_owned() }
             };
+            let stop = async {
+                let Some(cancel) = cancel else { return std::future::pending().await };
+                while !cancel.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                let _ = writer.signal(Sig::TERM).await;
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            };
             // 명령이 입력을 다 읽지 않고 끝나도 기다리지 않는다.
             tokio::select! {
                 () = feed => unreachable!(),
                 output = read => Ok(output),
+                () = stop => Err(AppError::new(
+                    "failed",
+                    "취소했지만 서버가 멈췄는지 확인하지 못했습니다. 목록을 새로 고쳐 확인해 주세요.",
+                )),
             }
         };
-        tokio::time::timeout(EXEC_TIMEOUT, run)
+        tokio::time::timeout(timeout.unwrap_or(Duration::MAX), run)
             .await
             .map_err(|_| AppError::new("timeout", "서버가 명령에 응답하지 않습니다."))?
     }
