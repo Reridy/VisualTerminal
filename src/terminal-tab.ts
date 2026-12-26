@@ -1,9 +1,10 @@
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
-import { api, toAppError, type AppError, type Host } from "./api";
+import { api, toAppError, type AppError, type Host, type Screen, type TerminalHandlers } from "./api";
 import { button, confirmDanger, el, notify, showDialog } from "./dom";
 import { FilePane } from "./file-pane";
 import { installKey } from "./keys";
+import { ScreenPane } from "./screen-pane";
 
 type State = "connecting" | "connected" | "closed";
 
@@ -18,6 +19,8 @@ export class TerminalTab {
   readonly panel: HTMLElement;
   private readonly tabButton: HTMLButtonElement;
   private readonly files = new FilePane();
+  private readonly screens: ScreenPane;
+  private readonly toggles: { button: HTMLButtonElement; pane: HTMLElement }[];
   private readonly tools: HTMLElement;
   private readonly banner = el("div", { className: "banner", hidden: true });
   private readonly term = new Terminal({
@@ -46,27 +49,46 @@ export class TerminalTab {
       removed: (t: TerminalTab) => void;
       /** 서버 정보가 그사이 수정됐을 수 있어 다시 접속할 때 새로 받는다. */
       currentHost: (id: string) => Host | undefined;
+      /** screen 세션을 새 탭으로 열거나, 이미 열린 탭이 있으면 그 탭으로 간다. */
+      openScreen: (host: Host, screen: Screen, from: string) => void;
     },
+    /** 있으면 셸 대신 이 screen 세션을 여는 탭이다. */
+    readonly screen?: Screen,
+    /** 처음 열 때 빌려 쓸, 이미 접속한 탭의 세션 번호 */
+    private borrow: string | null = null,
   ) {
-    this.tabButton = button(host.name, () => actions.select(this), "tab-name");
+    const title = screen ? `${host.name} · ${screen.name}` : host.name;
+    this.tabButton = button(title, () => actions.select(this), "tab-name");
     this.tabButton.setAttribute("role", "tab");
     const close = button("×", () => void this.requestClose(), "icon");
-    close.setAttribute("aria-label", `${host.name} 탭 닫기`);
+    close.setAttribute("aria-label", `${title} 탭 닫기`);
     this.tab = el("div", { className: "tab" }, this.tabButton, close);
 
-    const screen = el("div", { className: "screen" });
+    const terminal = el("div", { className: "screen" });
     this.banner.setAttribute("role", "status");
-    const toggleFiles = button("파일", () => this.toggleFiles(toggleFiles), "toggle");
+    this.screens = new ScreenPane(
+      (chosen, from) => actions.openScreen(this.host, chosen, from),
+      (text) => {
+        this.term.paste(text);
+        this.term.focus();
+      },
+    );
+    const toggle = (label: string, pane: HTMLElement) => ({
+      button: button(label, () => this.showPane(pane.hidden === true ? pane : null), "toggle"),
+      pane,
+    });
+    this.toggles = [toggle("파일", this.files.element), toggle("screen 세션", this.screens.element)];
     this.tools = el(
       "div",
       { className: "tools", hidden: true },
-      toggleFiles,
+      ...this.toggles.map((t) => t.button),
       button("서버에 SSH 키 등록", () => {
         if (this.sessionId) void installKey(this.sessionId, `${this.host.user}@${this.host.address}`);
       }),
     );
-    this.setFilesOpen(toggleFiles, true);
-    const workspace = el("div", { className: "workspace" }, this.files.element, this.files.splitter, screen);
+    const workspace = el("div", { className: "workspace" },
+      this.files.element, this.files.splitter, this.screens.element, terminal);
+    this.showPane(screen ? null : this.files.element);
     this.panel = el("section", { className: "panel" }, this.banner, this.tools, workspace);
 
     this.term.loadAddon(this.fitAddon);
@@ -79,22 +101,26 @@ export class TerminalTab {
       if (this.sessionId) void api.resize(this.sessionId, cols, rows);
     });
     this.term.attachCustomKeyEventHandler((e) => this.handleShortcut(e));
-    new ResizeObserver(() => this.fit()).observe(screen);
+    new ResizeObserver(() => this.fit()).observe(terminal);
     queueMicrotask(() => {
-      this.term.open(screen);
+      this.term.open(terminal);
       this.fit();
       void this.connect();
     });
   }
 
-  private toggleFiles(toggle: HTMLButtonElement) {
-    this.setFilesOpen(toggle, this.files.element.hidden === true);
+  private showPane(shown: HTMLElement | null) {
+    for (const { button, pane } of this.toggles) {
+      pane.hidden = pane !== shown;
+      button.setAttribute("aria-pressed", String(pane === shown));
+    }
+    this.files.splitter.hidden = this.files.element.hidden;
+    if (shown === this.screens.element) void this.screens.refresh();
     this.fit();
   }
 
-  private setFilesOpen(toggle: HTMLButtonElement, open: boolean) {
-    this.files.element.hidden = this.files.splitter.hidden = !open;
-    toggle.setAttribute("aria-pressed", String(open));
+  get hostId() {
+    return this.host.id;
   }
 
   get connected() {
@@ -103,6 +129,7 @@ export class TerminalTab {
 
   /** 창에 파일을 끌어다 놓았을 때 main.ts가 부른다. */
   dropFiles(paths: string[]) {
+    this.showPane(this.files.element);
     void this.files.upload(paths);
   }
 
@@ -117,6 +144,7 @@ export class TerminalTab {
     if (active) {
       this.fit();
       this.term.focus();
+      if (!this.screens.element.hidden) void this.screens.refresh();
     }
   }
 
@@ -133,7 +161,8 @@ export class TerminalTab {
   }
 
   private fit() {
-    if (!this.panel.hidden && this.term.element) this.fitAddon.fit();
+    // 생성자에서도 불리는데, 그때는 아직 터미널이 열리지 않았다.
+    if (this.term.element && !this.panel.hidden) this.fitAddon.fit();
   }
 
   /** Ctrl+C는 터미널의 중단 신호라서, 복사·붙여넣기는 Ctrl+Shift+C / V를 쓴다. */
@@ -195,31 +224,39 @@ export class TerminalTab {
     let id: string | null = null;
     let unreported = 0;
     let closed = false;
-    const { sessionId, warning } = await api.connect(
-      { id: this.host.id, secret, remember, size: [this.term.cols, this.term.rows] },
-      {
-        data: (bytes) =>
-          this.term.write(bytes, () => {
-            unreported += bytes.length;
-            if (id && unreported >= 32 * 1024) {
-              void api.seen(id, unreported);
-              unreported = 0;
-            }
-          }),
-        closed: ({ kind }) => {
-          closed = true;
-          this.sessionId = null;
-          this.files.detach();
-          if (id) void api.disconnect(id);
-          if (this.disposed) return;
-          this.fail(
-            kind === "exited"
-              ? "터미널을 종료했습니다."
-              : "서버와의 연결이 끊어졌습니다. 네트워크와 서버 상태를 확인해 주세요.",
-          );
-        },
+    const size: [number, number] = [this.term.cols, this.term.rows];
+    const handlers: TerminalHandlers = {
+      data: (bytes) =>
+        this.term.write(bytes, () => {
+          unreported += bytes.length;
+          if (id && unreported >= 32 * 1024) {
+            void api.seen(id, unreported);
+            unreported = 0;
+          }
+        }),
+      closed: ({ kind }) => {
+        closed = true;
+        this.sessionId = null;
+        this.files.detach();
+        this.screens.detach();
+        if (id) void api.disconnect(id);
+        if (this.disposed) return;
+        this.fail(
+          kind === "exited"
+            ? this.screen
+              ? `screen 세션 '${this.screen.name}'에서 나왔습니다. 세션을 종료하지 않았다면 작업은 서버에서 계속 실행됩니다.`
+              : "터미널을 종료했습니다."
+            : "서버와의 연결이 끊어졌습니다. 네트워크와 서버 상태를 확인해 주세요.",
+        );
       },
-    );
+    };
+    const from = this.borrow;
+    this.borrow = null;
+    const screen = this.screen?.id ?? null;
+    const { sessionId, warning } =
+      from && screen
+        ? await api.attachScreen({ sessionId: from, screen, size }, handlers)
+        : await api.connect({ id: this.host.id, secret, remember, screen, size }, handlers);
     id = sessionId;
     if (this.disposed || closed) {
       void api.disconnect(sessionId);
@@ -228,6 +265,7 @@ export class TerminalTab {
     this.sessionId = sessionId;
     this.setState("connected");
     this.files.attach(sessionId);
+    this.screens.attach(sessionId);
     // 접속하는 동안 창 크기가 바뀌었을 수 있다.
     void api.resize(sessionId, this.term.cols, this.term.rows);
     if (!this.panel.hidden) this.term.focus();
@@ -312,7 +350,8 @@ export class TerminalTab {
   }
 
   private async requestClose() {
-    if (this.state === "connected") {
+    // screen 탭은 닫아도 세션이 서버에 남으므로 묻지 않는다.
+    if (this.state === "connected" && !this.screen) {
       const ok = await confirmDanger(
         `${this.host.name} 접속을 끊을까요?`,
         "이 터미널에서 실행 중인 작업과 파일 전송도 함께 중단됩니다.",

@@ -251,7 +251,7 @@ pub fn install_command(public_key: &str) -> String {
     )
 }
 
-fn shell_quote(text: &str) -> String {
+pub fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 

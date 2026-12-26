@@ -220,6 +220,7 @@ const updates = http.createServer((req, res) => {
 });
 try {
   try { run("userdel", ["-rf", USER], { stdio: "ignore" }); } catch {}
+  rmSync(`/run/screen/S-${USER}`, { recursive: true, force: true });
   run("useradd", ["-m", "-s", "/bin/bash", USER]);
   run("chpasswd", [], { input: `${USER}:${PASSWORD}` });
   const home = `/home/${USER}`;
@@ -641,6 +642,97 @@ try {
     release = null;
   });
 
+  // ---------- 조각 3 ----------
+  const pane = ".panel:not([hidden]) .screen-pane";
+  const tabCount = () => js("return document.querySelectorAll('.tab').length");
+  const tick = async () => {
+    const read = () => readFileSync(`${home}/tick`, "utf8");
+    const before = read();
+    await sleep(500);
+    return read() !== before;
+  };
+  const inScreen = (name, label) =>
+    until(`${name} ${label}`, () => js("const b = [...document.querySelectorAll(arguments[0] + ' li')].find(l => l.querySelector('strong').textContent === arguments[1]); const x = b && [...b.querySelectorAll('button')].find(b => b.textContent === arguments[2]); x?.click(); return !!x", pane, name, label));
+
+  await test("screen 1·2: 세션을 만들면 새 탭에서 열린다", async () => {
+    await hostButton("Ed25519 키", "접속");
+    await click("screen 세션");
+    await waitText(`${pane} .status`, "세션이 없습니다");
+    await click("새 세션", pane);
+    for (const [bad, message] of [["a b", "빈칸은 쓸 수 없습니다"], ["가".repeat(21), "너무 깁니다"]]) {
+      await type("dialog [name=screenName]", bad);
+      await click("만들고 열기", "dialog");
+      await waitText("dialog .error", message);
+    }
+    await type("dialog [name=screenName]", "작업-1");
+    await click("만들고 열기", "dialog");
+    await until("새 탭", async () => (await tabCount()) === 2);
+    await waitText(".tab.active", "Ed25519 키 · 작업-1");
+    await waitScreen("$");
+    await keys("clear; echo 한글-$((6*7)); while true; do date +%N > ~/tick; sleep 0.1; done\n");
+    await waitScreen("한글-42");
+  });
+
+  await test("screen 3: 탭을 닫거나 연결이 끊겨도 작업이 계속된다", async () => {
+    await closeTab(false); // 확인 창 없이 닫힌다
+    await until("탭 닫힘", async () => (await tabCount()) === 1);
+    assert.ok(await tick(), "탭을 닫은 뒤에도 실행 중이어야 한다");
+    await waitText(`${pane} li`, "뒤에서 실행 중");
+    await shot("9-screens");
+    run("pkill", ["-KILL", "-u", USER, "sshd"]);
+    await waitText(".panel:not([hidden]) .banner", "연결이 끊어졌습니다");
+    assert.ok(await tick(), "연결이 끊긴 뒤에도 실행 중이어야 한다");
+    await click("다시 접속");
+    await waitText(`${pane} li`, "작업-1");
+    await inScreen("작업-1", "열기");
+    await waitScreen("한글-42");
+    await shot("9-screen-tab");
+  });
+
+  await test("screen 2: 열려 있는 세션을 또 열면 그 탭으로 가고, 원래 탭을 닫아도 살아 있다", async () => {
+    await js("document.querySelector('.tab .tab-name').click()");
+    await waitText(`${pane} li`, "열려 있음");
+    await inScreen("작업-1", "열기");
+    await waitText(".tab.active", "작업-1");
+    assert.equal(await tabCount(), 2);
+    await js("document.querySelector('.tab .tab-name').click()");
+    await closeTab(true);
+    await until("탭 하나", async () => (await tabCount()) === 1);
+    await ctrl("c");
+    await keys("clear; echo alive-$((40+2))\n");
+    await waitScreen("alive-42");
+  });
+
+  await test("screen 4: 종료는 확인을 받고 명령어를 보여준다", async () => {
+    await click("screen 세션");
+    await inScreen("작업-1", "종료");
+    await waitText("dialog .command", "작업-1' -X quit");
+    await click("취소", "dialog");
+    await inScreen("작업-1", "종료");
+    await click("세션 종료", "dialog");
+    await waitText(".panel:not([hidden]) .banner", "'작업-1'에서 나왔습니다");
+    await until("세션 없음", () => !readdirSync(`/run/screen/S-${USER}`).length);
+    await closeTab(false);
+  });
+
+  await test("screen 5: screen이 없는 서버에서는 설치 방법을 알려준다", async () => {
+    const path = run("sh", ["-c", "readlink -f $(command -v screen)"]).trim();
+    run("mv", [path, `${path}.vt-e2e`]);
+    try {
+      await hostButton("Ed25519 키", "접속");
+      await click("screen 세션");
+      await waitText(`${pane} li`, "sudo apt install screen");
+      await click("터미널에 입력하기", pane);
+      await waitScreen("$ sudo apt install screen");
+      await shot("9-no-screen");
+    } finally {
+      run("mv", [`${path}.vt-e2e`, path]);
+    }
+    await click("새로 고침", pane);
+    await waitText(`${pane} .status`, "세션이 없습니다");
+    await closeTab(true);
+  });
+
   await test("기준 4: 지문이 바뀐 서버는 막고, 이전 지문을 지워야만 다시 접속된다", async () => {
     await startSshd(hostKeys[1]);
     await hostButton("Ed25519 키", "접속");
@@ -664,6 +756,7 @@ try {
   updates.close();
   try { run("pkill", ["-KILL", "-u", USER]); } catch {}
   try { run("userdel", ["-rf", USER], { stdio: "ignore" }); } catch {}
+  rmSync(`/run/screen/S-${USER}`, { recursive: true, force: true });
   rmSync(tmp, { recursive: true, force: true });
 }
 const failed = results.filter((ok) => !ok).length;

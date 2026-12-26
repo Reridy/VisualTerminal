@@ -4,6 +4,7 @@
 mod error;
 mod files;
 mod keys;
+mod screen;
 mod secrets;
 mod session;
 mod ssh;
@@ -91,17 +92,19 @@ async fn connect(
     id: String,
     secret: Option<String>,
     remember: bool,
+    screen: Option<String>,
     size: (u32, u32),
     on_data: Channel<InvokeResponseBody>,
     on_closed: Channel<Closed>,
 ) -> Result<Connected> {
+    let command = screen.as_deref().map(screen::attach_command).transpose()?;
     let host = store.host(&id)?;
     let known = store.known_key(&host.address, host.port)?;
     // 저장소를 못 읽으면 저장된 비밀번호가 없는 것으로 보고 직접 입력받는다.
     let secret = secret.or_else(|| secrets::get(&id).ok().flatten());
     let credential = ssh::Credential::prepare(&host, secret.as_deref(), &keys)?;
     let handle = ssh::connect(&host, known.as_deref(), credential).await?;
-    let session_id = sessions.open(handle, size, on_data, on_closed).await?;
+    let session_id = sessions.open(handle, command, size, on_data, on_closed).await?;
     let warning = match secret {
         Some(secret) if remember => secrets::set(&id, &secret).err().map(|e| e.message),
         _ => None,
@@ -174,7 +177,12 @@ async fn install_key(
     session_id: String,
     id: String,
 ) -> Result<()> {
-    sessions.exec(&session_id, &keys::install_command(&keys.public_key(&id)?)).await
+    let output = sessions.lease(&session_id)?.exec(&keys::install_command(&keys.public_key(&id)?)).await?;
+    if output.status == Some(0) {
+        Ok(())
+    } else {
+        Err(output.failure())
+    }
 }
 
 #[tauri::command]
@@ -206,6 +214,41 @@ async fn delete_files(
     names: Vec<String>,
 ) -> Result<Outcome> {
     files::delete(&*sessions.sftp(&session_id).await?, &dir, &names).await
+}
+
+#[tauri::command]
+async fn list_screens(sessions: State<'_, Sessions>, session_id: String) -> Result<screen::Screens> {
+    screen::list(&sessions.lease(&session_id)?).await
+}
+
+#[tauri::command]
+async fn create_screen(sessions: State<'_, Sessions>, session_id: String, name: String) -> Result<screen::Screen> {
+    screen::create(&sessions.lease(&session_id)?, &name).await
+}
+
+#[tauri::command]
+fn quit_screen_command(id: String) -> Result<String> {
+    screen::quit_command(&id)
+}
+
+#[tauri::command]
+async fn quit_screen(sessions: State<'_, Sessions>, session_id: String, id: String) -> Result<()> {
+    screen::quit(&sessions.lease(&session_id)?, &id).await
+}
+
+/// 이미 열린 탭의 연결로 screen 세션을 연다.
+#[tauri::command]
+async fn attach_screen(
+    sessions: State<'_, Sessions>,
+    session_id: String,
+    screen: String,
+    size: (u32, u32),
+    on_data: Channel<InvokeResponseBody>,
+    on_closed: Channel<Closed>,
+) -> Result<Connected> {
+    let command = screen::attach_command(&screen)?;
+    let session_id = sessions.open_beside(&session_id, command, size, on_data, on_closed).await?;
+    Ok(Connected { session_id, warning: None })
 }
 
 /// 진행 중인 전송의 취소 신호
@@ -312,6 +355,11 @@ fn main() {
             make_dir,
             rename_file,
             delete_files,
+            list_screens,
+            create_screen,
+            quit_screen_command,
+            quit_screen,
+            attach_screen,
             transfer_conflicts,
             transfer,
             cancel_transfer,
