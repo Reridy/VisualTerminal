@@ -6,7 +6,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use russh::{ChannelMsg, Disconnect};
@@ -17,6 +17,8 @@ use tokio::sync::{
     mpsc::{unbounded_channel, UnboundedSender},
     OnceCell,
 };
+
+use zeroize::Zeroizing;
 
 use crate::{
     error::{AppError, Result},
@@ -52,7 +54,12 @@ struct Connection {
     leases: AtomicUsize,
     /// 파일 화면을 처음 열 때 만들고 연결이 끝날 때까지 함께 쓴다.
     sftp: OnceCell<Arc<SftpSession>>,
+    /// 확인된 sudo 비밀번호와 확인한 때. 디스크에는 저장하지 않는다.
+    admin: Mutex<Option<(Zeroizing<String>, Instant)>>,
 }
+
+/// sudo의 기본값과 같다.
+const ADMIN_TTL: Duration = Duration::from_secs(15 * 60);
 
 /// 연결을 쓰고 있다는 표시. 마지막 하나가 사라질 때 연결을 끊는다.
 pub struct Lease(Arc<Connection>);
@@ -63,25 +70,55 @@ impl Lease {
         Self(connection)
     }
 
+    pub fn admin(&self) -> Option<Zeroizing<String>> {
+        let mut admin = self.0.admin.lock().unwrap();
+        admin.take_if(|(_, since)| since.elapsed() > ADMIN_TTL);
+        admin.as_ref().map(|(password, _)| password.clone())
+    }
+
+    pub fn set_admin(&self, password: Option<Zeroizing<String>>) {
+        *self.0.admin.lock().unwrap() = password.map(|p| (p, Instant::now()));
+    }
+
     /// 터미널과 별개로 명령 하나를 실행하고 끝날 때까지 기다린다.
     pub async fn exec(&self, command: &str) -> Result<Output> {
+        let RawOutput { status, stdout, stderr } = self.run(command, b"", EXEC_MAX_OUTPUT).await?;
+        Ok(Output { status, stdout: String::from_utf8_lossy(&stdout).into_owned(), stderr })
+    }
+
+    /// 표준 입력을 주고 명령을 실행한다. 출력이 max를 넘으면 뒤를 버린다.
+    pub async fn run(&self, command: &str, stdin: &[u8], max: usize) -> Result<RawOutput> {
         let lost = |e: russh::Error| AppError::new("lost", format!("서버에서 명령을 실행하지 못했습니다. ({e})"));
         let run = async {
-            let mut channel = self.0.handle.channel_open_session().await.map_err(lost)?;
+            let channel = self.0.handle.channel_open_session().await.map_err(lost)?;
             channel.exec(true, command).await.map_err(lost)?;
-            let (mut status, mut stdout, mut stderr) = (None, vec![], vec![]);
-            while let Some(msg) = channel.wait().await {
-                match msg {
-                    ChannelMsg::Data { data } if stdout.len() < EXEC_MAX_OUTPUT => stdout.extend_from_slice(&data),
-                    ChannelMsg::ExtendedData { data, .. } if stderr.len() < EXEC_MAX_OUTPUT => {
-                        stderr.extend_from_slice(&data)
-                    }
-                    ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
-                    _ => {}
+            let (mut reader, writer) = channel.split();
+            let feed = async {
+                if !stdin.is_empty() {
+                    let _ = writer.data(stdin).await;
                 }
+                let _ = writer.eof().await;
+                std::future::pending::<()>().await
+            };
+            let read = async {
+                let (mut status, mut stdout, mut stderr) = (None, vec![], vec![]);
+                while let Some(msg) = reader.wait().await {
+                    match msg {
+                        ChannelMsg::Data { data } if stdout.len() < max => stdout.extend_from_slice(&data),
+                        ChannelMsg::ExtendedData { data, .. } if stderr.len() < EXEC_MAX_OUTPUT => {
+                            stderr.extend_from_slice(&data)
+                        }
+                        ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
+                        _ => {}
+                    }
+                }
+                RawOutput { status, stdout, stderr: String::from_utf8_lossy(&stderr).into_owned() }
+            };
+            // 명령이 입력을 다 읽지 않고 끝나도 기다리지 않는다.
+            tokio::select! {
+                () = feed => unreachable!(),
+                output = read => Ok(output),
             }
-            let text = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
-            Ok(Output { status, stdout: text(stdout), stderr: text(stderr) })
         };
         tokio::time::timeout(EXEC_TIMEOUT, run)
             .await
@@ -98,6 +135,12 @@ impl Drop for Lease {
             });
         }
     }
+}
+
+pub struct RawOutput {
+    pub status: Option<u32>,
+    pub stdout: Vec<u8>,
+    pub stderr: String,
 }
 
 /// 터미널 없이 실행한 명령의 결과
@@ -196,7 +239,7 @@ impl Sessions {
         on_data: Channel<InvokeResponseBody>,
         on_closed: Channel<Closed>,
     ) -> Result<String> {
-        let connection = Arc::new(Connection { handle, leases: AtomicUsize::new(0), sftp: OnceCell::new() });
+        let connection = Arc::new(Connection { handle, leases: AtomicUsize::new(0), sftp: OnceCell::new(), admin: Mutex::default() });
         self.open_on(connection, command, size, on_data, on_closed).await
     }
 

@@ -4,7 +4,7 @@ import { button, el, showDialog } from "./dom";
 const RECHECK_MS = 6 * 60 * 60 * 1000;
 
 /** 켤 때와 6시간마다 새 버전을 확인한다. 설치는 사용자가 눌러야만 시작한다. */
-export function startUpdates(root: HTMLElement, hasConnections: () => boolean) {
+export function startUpdates(root: HTMLElement, hasConnections: () => boolean, unsaved: () => string[]) {
   const text = el("span");
   /** 새 버전을 찾았을 때만 채운다. */
   let install: (() => void) | null = null;
@@ -48,6 +48,8 @@ export function startUpdates(root: HTMLElement, hasConnections: () => boolean) {
       ],
       confirm: "업데이트하고 다시 시작",
       submit: async () => {
+        const names = unsaved();
+        if (names.length) throw new Error(`편집 중인 문서를 먼저 저장하고 탭을 닫아 주세요: ${names.join(", ")}`);
         progress.hidden = false;
         try {
           await api.installUpdate((percent) => (progress.value = percent));

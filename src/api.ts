@@ -46,6 +46,14 @@ export interface Screen {
   state: "attached" | "detached" | "dead";
 }
 
+export interface RemoteDocument {
+  path: string;
+  text: string;
+  encoding: "UTF-8" | "UTF-8 BOM" | "EUC-KR";
+  lineEnd: "LF" | "CRLF" | "mixed";
+  version: string;
+}
+
 export type Direction = "upload" | "download";
 export type Progress = { done: number; total: number; name: string };
 
@@ -108,6 +116,8 @@ export const api = {
     invoke<{ path: string; entries: FileEntry[] }>("list_files", { sessionId, path }),
   makeDir: (sessionId: string, dir: string, name: string) =>
     invoke<void>("make_dir", { sessionId, dir, name }),
+  createFile: (sessionId: string, dir: string, name: string) =>
+    invoke<void>("create_file", { sessionId, dir, name }),
   renameFile: (sessionId: string, dir: string, from: string, to: string) =>
     invoke<void>("rename_file", { sessionId, dir, from, to }),
   deleteFiles: (sessionId: string, dir: string, names: string[]) =>
@@ -126,6 +136,26 @@ export const api = {
     onProgress: (p: Progress) => void,
   ) => invoke<Outcome>("transfer", { ...args, onProgress: new Channel<Progress>(onProgress) }),
   cancelTransfer: (transferId: string) => invoke<void>("cancel_transfer", { transferId }),
+
+  openDocument: (sessionId: string, path: string, admin: boolean) =>
+    invoke<RemoteDocument>("open_document", { sessionId, path, admin }),
+  saveDocument: (
+    args: Omit<RemoteDocument, "version"> & {
+      sessionId: string;
+      version: string | null;
+      admin: boolean;
+      skipCheck: boolean;
+    },
+  ) => invoke<{ version: string; backup: string | null }>("save_document", args),
+  adminUnlocked: (sessionId: string) => invoke<boolean>("admin_unlocked", { sessionId }),
+  unlockAdmin: (sessionId: string, password: string) => invoke<void>("unlock_admin", { sessionId, password }),
+  opensOutside: (name: string) => invoke<boolean>("opens_outside", { name }),
+  openExternal: (sessionId: string, path: string, onChange: () => void) =>
+    invoke<string>("open_external", { sessionId, path, onChange: new Channel<null>(onChange) }),
+  syncExternal: (id: string, sessionId: string, overwrite: boolean) =>
+    invoke<boolean>("sync_external", { id, sessionId, overwrite }),
+  showExternal: (id: string) => invoke<void>("show_external", { id }),
+  closeExternal: (id: string) => invoke<void>("close_external", { id }),
 
   checkUpdate: () => invoke<UpdateStatus>("check_update"),
   installUpdate: (onProgress: (percent: number) => void) =>
