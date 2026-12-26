@@ -40,6 +40,12 @@ export interface Outcome {
   cancelled: boolean;
 }
 
+export interface Screen {
+  id: string;
+  name: string;
+  state: "attached" | "detached" | "dead";
+}
+
 export type Direction = "upload" | "download";
 export type Progress = { done: number; total: number; name: string };
 
@@ -57,6 +63,14 @@ export function toAppError(e: unknown): AppError {
   return { code: "unknown", message: `예상하지 못한 오류입니다. (${String(e)})` };
 }
 
+type Connected = { sessionId: string; warning: string | null };
+export type TerminalHandlers = { data: (bytes: Uint8Array) => void; closed: (c: Closed) => void };
+
+const channels = (handlers: TerminalHandlers) => ({
+  onData: new Channel<ArrayBuffer>((buf) => handlers.data(new Uint8Array(buf))),
+  onClosed: new Channel<Closed>(handlers.closed),
+});
+
 export const api = {
   listHosts: () => invoke<Host[]>("list_hosts"),
   saveHost: (host: Host) => invoke<Host>("save_host", { host }),
@@ -65,18 +79,18 @@ export const api = {
   forgetHostKey: (id: string) => invoke<void>("forget_host_key", { id }),
   hasSavedSecret: (id: string) => invoke<boolean>("has_saved_secret", { id }),
   forgetSecret: (id: string) => invoke<void>("forget_secret", { id }),
-  connect(
-    args: { id: string; secret: string | null; remember: boolean; size: [number, number] },
-    handlers: { data: (bytes: Uint8Array) => void; closed: (c: Closed) => void },
-  ) {
-    const onData = new Channel<ArrayBuffer>((buf) => handlers.data(new Uint8Array(buf)));
-    const onClosed = new Channel<Closed>(handlers.closed);
-    return invoke<{ sessionId: string; warning: string | null }>("connect", {
-      ...args,
-      onData,
-      onClosed,
-    });
-  },
+  connect: (
+    args: { id: string; secret: string | null; remember: boolean; screen: string | null; size: [number, number] },
+    handlers: TerminalHandlers,
+  ) => invoke<Connected>("connect", { ...args, ...channels(handlers) }),
+  /** 이미 접속한 탭의 연결로 screen 세션을 연다. */
+  attachScreen: (args: { sessionId: string; screen: string; size: [number, number] }, handlers: TerminalHandlers) =>
+    invoke<Connected>("attach_screen", { ...args, ...channels(handlers) }),
+  listScreens: (sessionId: string) =>
+    invoke<{ installed: boolean; screens: Screen[] }>("list_screens", { sessionId }),
+  createScreen: (sessionId: string, name: string) => invoke<Screen>("create_screen", { sessionId, name }),
+  quitScreenCommand: (id: string) => invoke<string>("quit_screen_command", { id }),
+  quitScreen: (sessionId: string, id: string) => invoke<void>("quit_screen", { sessionId, id }),
   write: (sessionId: string, data: string) => invoke<void>("write", { sessionId, data }),
   resize: (sessionId: string, cols: number, rows: number) =>
     invoke<void>("resize", { sessionId, cols, rows }),

@@ -1,7 +1,7 @@
 import "@xterm/xterm/css/xterm.css";
 import "./style.css";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { api, toAppError, type Host } from "./api";
+import { api, toAppError, type Host, type Screen } from "./api";
 import { button, confirmDanger, el, notify } from "./dom";
 import { editHost } from "./host-form";
 import { manageKeys } from "./keys";
@@ -20,16 +20,24 @@ function select(tab: TerminalTab | undefined) {
   $("empty").hidden = tabs.length > 0;
 }
 
-function openTerminal(host: Host) {
-  const tab = new TerminalTab(host, {
+function openScreen(host: Host, screen: Screen, from: string) {
+  const open = tabs.find((t) => t.connected && t.hostId === host.id && t.screen?.id === screen.id);
+  if (open) select(open);
+  else openTerminal(host, screen, from);
+}
+
+function openTerminal(host: Host, screen?: Screen, from?: string) {
+  const actions = {
     select,
-    currentHost: (id) => hosts.find((h) => h.id === id),
-    removed: (t) => {
+    openScreen,
+    currentHost: (id: string) => hosts.find((h) => h.id === id),
+    removed: (t: TerminalTab) => {
       const index = tabs.indexOf(t);
       tabs.splice(index, 1);
       select(t === active ? (tabs[index] ?? tabs[index - 1]) : active);
     },
-  });
+  };
+  const tab = new TerminalTab(host, actions, screen, from);
   tabs.push(tab);
   $("tabs").append(tab.tab);
   $("panels").append(tab.panel);
