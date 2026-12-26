@@ -1,9 +1,14 @@
-// 실제로 빌드한 앱을 실제 sshd에 붙여 SPEC.md의 조각 1 완료 기준을 확인한다.
+// 실제로 빌드한 앱을 실제 sshd에 붙여 SPEC.md의 완료 기준을 확인한다.
 // Linux 전용이고 root 권한이 필요하다(시험용 사용자와 SSH 서버를 만든다).
-// 실행: npx tauri build --debug --no-bundle && sudo -E xvfb-run -a npm run e2e
+// 실행: npm run e2e:build && sudo -E xvfb-run -a npm run e2e
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { chmodSync, chownSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import {
+  chmodSync, chownSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync,
+  symlinkSync, writeFileSync,
+} from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -17,9 +22,10 @@ const SSH_PORT = 22422;
 const DRIVER_PORT = 22423;
 const FAKE_PORT = 22424;
 const WEB_PORT = 22425;
+const UPDATE_PORT = 22426; // build.mjs가 시험용 앱에 넣는 주소와 같아야 한다
 
 assert.equal(process.getuid(), 0, "root 권한으로 실행해야 합니다");
-assert.ok(existsSync(APP), "먼저 앱을 빌드하세요: npx tauri build --debug --no-bundle");
+assert.ok(existsSync(APP), "먼저 앱을 빌드하세요: npm run e2e:build");
 rmSync(OUT, { recursive: true, force: true });
 mkdirSync(OUT, { recursive: true });
 const tmp = mkdtempSync(join(tmpdir(), "vt-e2e-"));
@@ -64,7 +70,8 @@ async function startSshd(hostKey) {
     [
       `Port ${SSH_PORT}`, "ListenAddress 127.0.0.1", `HostKey ${hostKey}`, "UsePAM yes",
       "PasswordAuthentication yes", "KbdInteractiveAuthentication no", "PidFile none",
-      `AuthorizedKeysFile ${tmp}/authorized_keys`, "StrictModes no", `AllowUsers ${USER}`,
+      `AuthorizedKeysFile ${tmp}/authorized_keys .ssh/authorized_keys`, "StrictModes no", `AllowUsers ${USER}`,
+      "Subsystem sftp internal-sftp",
     ].join("\n"),
   );
   await sleep(200);
@@ -102,8 +109,9 @@ const shot = async (name) => writeFileSync(join(OUT, `${name}.png`), Buffer.from
 
 const text = (css) => js("return [...document.querySelectorAll(arguments[0])].filter(e => e.offsetParent || e.closest('dialog')).map(e => e.textContent).join('\\n')", css);
 async function click(label, scope = "body") {
+  // 창이 겹쳐 있으면 맨 위의 창에서 찾는다.
   const el = await until(`'${label}' 버튼`, () =>
-    js("return [...document.querySelectorAll(arguments[0] + ' button')].find(b => (b.textContent === arguments[1] || b.ariaLabel === arguments[1]) && b.getClientRects().length) ?? null", scope, label));
+    js("return [...document.querySelectorAll(arguments[0] + ' button')].reverse().find(b => (b.textContent === arguments[1] || b.ariaLabel === arguments[1]) && b.getClientRects().length) ?? null", scope, label));
   await s("POST", `/element/${Object.values(el)[0]}/click`, {});
 }
 async function type(css, value) {
@@ -132,7 +140,7 @@ const waitScreen = (part, timeout) =>
     throw new Error(`${e.message}\n현재 화면:\n${await screen()}`);
   });
 
-async function addHost({ name, address = "127.0.0.1", port = SSH_PORT, key }) {
+async function addHost({ name, address = "127.0.0.1", port = SSH_PORT, key, stored }) {
   await click("서버 추가", "aside");
   await type("dialog [name=name]", name);
   await type("dialog [name=address]", address);
@@ -141,6 +149,10 @@ async function addHost({ name, address = "127.0.0.1", port = SSH_PORT, key }) {
   if (key) {
     await s("POST", `/element/${await find("dialog input[value=key]")}/click`, {});
     await type("dialog [name=keyPath]", key);
+  }
+  if (stored) {
+    await s("POST", `/element/${await find("dialog input[value=stored]")}/click`, {});
+    await js("const o = document.querySelector('dialog [name=keyId]'); o.value = [...o.options].find(x => x.text === arguments[0]).value", stored);
   }
   await click("저장", "dialog");
   await waitText("#hosts", name);
@@ -154,6 +166,31 @@ async function closeTab(connected) {
   if (connected) await click("접속 끊기", "dialog");
   await until("탭 닫힘", () => js("return !document.querySelector('.tab.active') || !document.querySelector('dialog')"));
 }
+
+// ---------- 파일 화면 ----------
+const files = ".panel:not([hidden]) .files";
+const sha = (path) => createHash("sha256").update(readFileSync(path)).digest("hex");
+async function clickRow(name, times = 1) {
+  const el = await until(`'${name}' 파일`, () =>
+    js("return [...document.querySelectorAll(arguments[0] + ' tbody tr')].find(r => r.dataset.name === arguments[1])?.querySelector('button') ?? null", files, name));
+  const mouse = { type: "pointer", id: "mouse", actions: [
+    { type: "pointerMove", origin: el, x: 0, y: 0 },
+    ...Array(times).fill([{ type: "pointerDown", button: 0 }, { type: "pointerUp", button: 0 }]).flat(),
+  ] };
+  await s("POST", "/actions", { actions: [mouse] });
+}
+async function goTo(path) {
+  await type(`${files} [name=path]`, path);
+  await s("POST", `/element/${await find(`${files} [name=path]`)}/value`, { text: "\uE007" });
+  await until(`${path} 열림`, () => js("return document.querySelector(arguments[0] + ' [name=path]').value === arguments[1] && !document.querySelector(arguments[0] + ' > .status').textContent.includes('불러오는')", files, path));
+}
+/** 실제 끌어다 놓기 때 Tauri가 보내는 것과 같은 이벤트를 보낸다. */
+const drop = (paths) =>
+  js("window.__TAURI_INTERNALS__.invoke('plugin:event|emit', { event: 'tauri://drag-drop', payload: { paths: arguments[0], position: { x: 1, y: 1 } } })", paths);
+const waitTransfer = async (part, timeout = 30000) => {
+  await waitText(`${files} .transfers`, part, timeout);
+  await click("지우기", `${files} .transfers`);
+};
 
 // ---------- 시험 ----------
 const results = [];
@@ -175,6 +212,12 @@ async function test(name, fn) {
 
 const fake = net.createServer((c) => c.on("error", () => {})); // 접속은 받지만 아무 말도 하지 않는 서버
 const web = net.createServer((c) => c.on("error", () => {}).end("HTTP/1.1 400 Bad Request\r\n\r\n"));
+let release = null; // 업데이트 서버가 안내할 내용. null이면 새 버전 없음
+const updates = http.createServer((req, res) => {
+  if (req.url === "/app") return res.end("fake installer");
+  if (!release) return res.writeHead(204).end();
+  res.end(JSON.stringify(release));
+});
 try {
   try { run("userdel", ["-rf", USER], { stdio: "ignore" }); } catch {}
   run("useradd", ["-m", "-s", "/bin/bash", USER]);
@@ -190,10 +233,18 @@ try {
   await startSshd(hostKeys[0]);
   fake.listen(FAKE_PORT, "127.0.0.1");
   web.listen(WEB_PORT, "127.0.0.1");
+  updates.listen(UPDATE_PORT, "127.0.0.1");
+
+  // 앱이 쓰는 '내 PC'의 홈과 다운로드 폴더
+  const pc = join(tmp, "pc");
+  const downloads = join(pc, "Downloads");
+  mkdirSync(join(pc, ".config"), { recursive: true });
+  mkdirSync(downloads);
+  writeFileSync(join(pc, ".config/user-dirs.dirs"), 'XDG_DOWNLOAD_DIR="$HOME/Downloads"\n');
 
   driver = spawn("WebKitWebDriver", [`--port=${DRIVER_PORT}`], {
     stdio: "ignore",
-    env: { ...process.env, XDG_DATA_HOME: join(tmp, "data"), WEBKIT_DISABLE_COMPOSITING_MODE: "1", TAURI_AUTOMATION: "true", TAURI_WEBVIEW_AUTOMATION: "true" },
+    env: { ...process.env, HOME: pc, XDG_CONFIG_HOME: join(pc, ".config"), XDG_DATA_HOME: join(tmp, "data"), WEBKIT_DISABLE_COMPOSITING_MODE: "1", TAURI_AUTOMATION: "true", TAURI_WEBVIEW_AUTOMATION: "true" },
   });
   await until("WebDriver", () => wd("GET", "/status"));
   await openApp();
@@ -342,6 +393,254 @@ try {
     }
   });
 
+  // ---------- 조각 2 ----------
+  const asUser = (command) => run("su", [USER, "-c", command]);
+  await test("파일 1: 폴더 이동, 정렬 정보, 숨김 파일 켜고 끄기", async () => {
+    asUser("mkdir -p ~/work/안쪽 && echo hi > ~/work/안쪽/a.txt && ln -s ~/work ~/work-link && touch \"$(printf '/home/vt-e2e/work/bad\\377name')\"");
+    await hostButton("Ed25519 키", "접속");
+    await clickRow("work", 2);
+    await waitText(`${files} tbody`, "안쪽");
+    assert.equal(await js("return document.querySelector(arguments[0] + ' [name=path]').value", files), `${home}/work`);
+    assert.ok(await js("return document.querySelector(arguments[0] + ' .name:disabled') !== null", files), "읽을 수 없는 이름은 잠근다");
+    await click("상위 폴더");
+    await waitText(`${files} tbody`, "work-link");
+    assert.ok(!(await text(`${files} tbody`)).includes(".bashrc"));
+    await s("POST", `/element/${await find(`${files} [name=showHidden]`)}/click`, {});
+    await waitText(`${files} tbody`, ".bashrc");
+    await shot("6-files");
+    await clickRow("work-link", 2);
+    await waitText(`${files} tbody`, "안쪽");
+  });
+
+  await test("파일 3·4: 새 폴더, 이름 변경, 삭제와 명령어 표시", async () => {
+    await goTo(`${home}/work`);
+    await click("새 폴더", files);
+    await type("dialog [name=fileName]", "../탈출");
+    await click("만들기", "dialog");
+    await waitText("dialog .error", "/ 를 쓸 수 없고");
+    await type("dialog [name=fileName]", "새 폴더");
+    await click("만들기", "dialog");
+    await waitText(`${files} .shown-command`, `mkdir '${home}/work/새 폴더'`);
+    await clickRow("새 폴더");
+    await click("이름 변경", files);
+    await type("dialog [name=fileName]", "안쪽");
+    await click("변경", "dialog");
+    await waitText("dialog .error", "이미 있습니다");
+    await type("dialog [name=fileName]", "지울 폴더");
+    await click("변경", "dialog");
+    await waitText(`${files} tbody`, "지울 폴더");
+    // 폴더 안의 링크가 가리키는 바깥 파일은 지워지면 안 된다.
+    asUser("cd ~/work/지울* && mkdir -p x/y && touch x/y/z && ln -s ~/work/안쪽 out && ln -s ~/work/안쪽/a.txt out.txt");
+    await clickRow("지울 폴더");
+    await click("삭제", files);
+    await waitText("dialog", `rm -r '${home}/work/지울 폴더'`);
+    await shot("6-delete");
+    await click("삭제", "dialog");
+    await until("삭제됨", () => !existsSync(`${home}/work/지울 폴더`));
+    assert.ok(existsSync(`${home}/work/안쪽/a.txt`), "링크 바깥 파일은 남아야 한다");
+  });
+
+  const big = join(tmp, "큰 파일.bin");
+  await test("파일 2: 끌어다 놓아 폴더째 올리고, 받은 내용이 같다", async () => {
+    writeFileSync(big, randomBytes(30 << 20));
+    const folder = join(tmp, "올릴 폴더");
+    mkdirSync(join(folder, "하위/빈 폴더"), { recursive: true });
+    writeFileSync(join(folder, "하위/메모.txt"), "한글 메모");
+    writeFileSync(join(folder, "empty"), "");
+    symlinkSync(folder, join(folder, "loop"));
+    const start = Date.now();
+    await drop([big, folder]);
+    await waitText("dialog .failures", "폴더 링크는 올리지 않습니다", 30000);
+    console.log(`      30 MB 올리기 ${((Date.now() - start) / 1000).toFixed(1)}초`);
+    await click("닫기", "dialog");
+    await waitTransfer("완료");
+    assert.equal(sha(`${home}/work/큰 파일.bin`), sha(big));
+    assert.equal(readFileSync(`${home}/work/올릴 폴더/하위/메모.txt`, "utf8"), "한글 메모");
+    assert.ok(statSync(`${home}/work/올릴 폴더/하위/빈 폴더`).isDirectory());
+    assert.equal(statSync(`${home}/work/큰 파일.bin`).uid, uid);
+    await clickRow("큰 파일.bin");
+    await click("다운로드", files);
+    await waitTransfer("완료 (다운로드 폴더)");
+    assert.equal(sha(join(downloads, "큰 파일.bin")), sha(big));
+    await clickRow("올릴 폴더");
+    await click("다운로드", files);
+    await waitTransfer("완료 (다운로드 폴더)");
+    assert.equal(readFileSync(join(downloads, "올릴 폴더/하위/메모.txt"), "utf8"), "한글 메모");
+  });
+
+  await test("파일 3: 덮어쓰기는 확인받고, 원래 권한과 링크를 지킨다", async () => {
+    asUser("cd ~/work && echo old > secret.txt && chmod 600 secret.txt && ln -s secret.txt linked.txt");
+    const local = join(tmp, "secret.txt");
+    const linked = join(tmp, "linked.txt");
+    writeFileSync(local, "new");
+    writeFileSync(linked, "via link");
+    await drop([local]);
+    await waitText("dialog", "덮어쓸까요");
+    await click("취소", "dialog");
+    await sleep(300);
+    assert.equal(readFileSync(`${home}/work/secret.txt`, "utf8"), "old\n");
+    await drop([local]);
+    await click("덮어쓰기", "dialog");
+    await waitTransfer("완료");
+    assert.equal(readFileSync(`${home}/work/secret.txt`, "utf8"), "new");
+    assert.equal(statSync(`${home}/work/secret.txt`).mode & 0o777, 0o600);
+    await drop([linked]);
+    await click("덮어쓰기", "dialog");
+    await waitTransfer("완료");
+    assert.ok(lstatSync(`${home}/work/linked.txt`).isSymbolicLink());
+    assert.equal(readFileSync(`${home}/work/secret.txt`, "utf8"), "via link");
+  });
+
+  await test("파일 2: 전송을 취소하면 원래 파일이 남고 찌꺼기가 없다", async () => {
+    const huge = join(tmp, "secret.txt");
+    run("truncate", ["-s", "3G", huge]);
+    await drop([huge]);
+    await click("덮어쓰기", "dialog");
+    await waitText(`${files} .transfers`, "MB /");
+    await shot("6-transfer");
+    await click("취소", `${files} .transfers`);
+    await waitTransfer("취소됨");
+    rmSync(huge);
+    assert.equal(readFileSync(`${home}/work/secret.txt`, "utf8"), "via link");
+    assert.deepEqual(readdirSync(`${home}/work`).filter((n) => n.includes(".vt-")), []);
+  });
+
+  await test("파일 5: 권한 없음과 공간 부족을 알려준다", async () => {
+    await type(`${files} [name=path]`, "/root");
+    await s("POST", `/element/${await find(`${files} [name=path]`)}/value`, { text: "\uE007" });
+    await waitText(`${files} > .status`, "권한이 없습니다");
+    const small = join(tmp, "small");
+    mkdirSync(small);
+    run("mount", ["-t", "tmpfs", "-o", `size=1M,uid=${uid}`, "tmpfs", small]);
+    try {
+      await goTo(small);
+      await drop([big]);
+      await waitText("dialog", "디스크 공간이 부족합니다");
+      await click("닫기", "dialog");
+      await click("지우기", `${files} .transfers`);
+      assert.deepEqual(readdirSync(small), []);
+      await goTo("/etc");
+      await drop([join(tmp, "linked.txt")]);
+      await waitText("dialog .failures", "권한이 없습니다");
+      await click("닫기", "dialog");
+      await click("지우기", `${files} .transfers`);
+    } finally {
+      run("umount", ["-l", small]);
+    }
+  });
+
+  await test("보안: 서버가 준 위험한 파일 이름이 다운로드 폴더를 벗어나지 못한다", async () => {
+    asUser("mkdir -p ~/work/evil && cd ~/work/evil && echo x > '..\\..\\evil.exe' && echo x > 'NUL.txt' && mkfifo pipe");
+    await goTo(`${home}/work`);
+    await clickRow("evil");
+    await click("다운로드", files);
+    await waitText("dialog .failures", "일반 파일이 아닙니다");
+    await click("닫기", "dialog");
+    await waitTransfer("완료");
+    assert.deepEqual(readdirSync(join(downloads, "evil")).sort(), [".._.._evil.exe", "_NUL.txt"]);
+    await closeTab(true);
+  });
+
+  await test("키: 새 키를 만들어 서버에 등록하고 그 키로 접속한다", async () => {
+    asUser("mkdir -p ~/.ssh && printf 'ssh-ed25519 AAAAold no-newline' > ~/.ssh/authorized_keys");
+    await click("SSH 키 관리");
+    await click("새 키 만들기", "dialog");
+    await type("dialog [name=keyName]", "만든 키");
+    await click("만들기", "dialog");
+    await waitText("dialog .keys", "만든 키");
+    await shot("7-keys");
+    await click("닫기", "dialog");
+    await hostButton("Ed25519 키", "접속");
+    for (let i = 0; i < 2; i++) {
+      await click("서버에 SSH 키 등록");
+      await waitText("dialog", "authorized_keys");
+      if (!i) await shot("7-install-key");
+      await click("등록", "dialog");
+      await waitText("dialog", "키를 등록했습니다");
+      await click("닫기", "dialog");
+    }
+    const lines = readFileSync(`${home}/.ssh/authorized_keys`, "utf8").split("\n");
+    assert.equal(lines.length, 3, "기존 줄과 새 키가 한 줄씩, 두 번 눌러도 한 번만 등록된다");
+    assert.equal(lines[0], "ssh-ed25519 AAAAold no-newline");
+    assert.equal(statSync(`${home}/.ssh/authorized_keys`).uid, uid);
+    await closeTab(true);
+    await addHost({ name: "보관 키 서버", stored: "만든 키" });
+    await hostButton("보관 키 서버", "접속");
+    await waitScreen("$");
+    await closeTab(true);
+  });
+
+  await test("키: 클립보드에서 가져오면 클립보드가 비고, 디스크에 평문이 없다", async () => {
+    const copy = (value) => run("xclip", ["-selection", "clipboard"], { input: value, stdio: ["pipe", "ignore", "ignore"] });
+    const pem = readFileSync(userKeys.rsa, "utf8");
+    await click("SSH 키 관리");
+    await click("클립보드에서 가져오기", "dialog");
+    await type("dialog [name=keyName]", "옮긴 키");
+    copy(readFileSync(`${userKeys.rsa}.pub`, "utf8"));
+    await click("가져오고 클립보드 비우기", "dialog");
+    await waitText("dialog .error", "공개 키가 복사되어 있습니다");
+    copy(pem);
+    await click("가져오고 클립보드 비우기", "dialog");
+    await waitText("dialog .keys", "옮긴 키");
+    let left = "";
+    try { left = run("timeout", ["2", "xclip", "-selection", "clipboard", "-o"], { stdio: ["ignore", "pipe", "ignore"] }); } catch {}
+    assert.equal(left.trim(), "");
+    const secretLine = pem.split("\n")[5];
+    const stored = run("find", [join(tmp, "data"), "-type", "f"]).trim().split("\n");
+    assert.ok(stored.some((f) => f.endsWith(".key")));
+    for (const f of stored) {
+      const bytes = readFileSync(f, "latin1");
+      assert.ok(!bytes.includes("PRIVATE KEY") && !bytes.includes(secretLine), `평문 키가 있음: ${f}`);
+    }
+    // 쓰는 중인 키는 지워지지 않는다.
+    await click("삭제", "dialog .keys li:first-child");
+    await click("키 삭제", "dialog");
+    await waitText("dialog .status", "이 키를 쓰는 서버가 있습니다");
+    await click("닫기", "dialog");
+    await addHost({ name: "옮긴 키 서버", stored: "옮긴 키" });
+    await hostButton("옮긴 키 서버", "접속");
+    await waitScreen("$");
+    await closeTab(true);
+  });
+
+  await test("업데이트: 새 버전을 알려주고, 위조된 파일은 설치하지 않는다", async () => {
+    const sign = (key, version) => {
+      const file = join(tmp, `app-${key}-${version}`);
+      writeFileSync(file, "fake installer");
+      run("npx", ["tauri", "signer", "sign", "-f", `tests/e2e/keys/${key}`, "-p", "", "--app-version", version, file]);
+      return readFileSync(`${file}.sig`, "utf8").trim();
+    };
+    const offer = (signature) => {
+      release = {
+        version: "9.9.9", notes: "시험용 변경 사항",
+        platforms: { "linux-x86_64": { url: `http://127.0.0.1:${UPDATE_PORT}/app`, signature } },
+      };
+    };
+    await click("업데이트 확인", "#update");
+    await waitText("#update", "(최신)");
+    const attempt = async (signature) => {
+      offer(signature);
+      await closeApp();
+      await openApp();
+      await waitText("#update", "새 버전 9.9.9");
+      await click("업데이트", "#update");
+      await waitText("dialog .notes", "시험용 변경 사항");
+      await click("업데이트하고 다시 시작", "dialog");
+      await waitText("dialog", "설치된 버전은 그대로입니다");
+      const message = (await text("dialog .error")).trim();
+      await shot("8-update");
+      await click("취소", "dialog");
+      return message;
+    };
+    const forged = await attempt(sign("attacker", "9.9.9"));
+    const downgrade = await attempt(sign("trusted", "0.0.1"));
+    // 진짜 서명은 확인을 통과하고 그다음 단계에서 멈춘다(Linux 시험 빌드는 설치 대상이 아니다).
+    const genuine = await attempt(sign("trusted", "9.9.9"));
+    console.log(`      위조: ${forged}\n      옛 버전: ${downgrade}\n      진짜: ${genuine}`);
+    assert.equal(new Set([forged, downgrade, genuine]).size, 3);
+    release = null;
+  });
+
   await test("기준 4: 지문이 바뀐 서버는 막고, 이전 지문을 지워야만 다시 접속된다", async () => {
     await startSshd(hostKeys[1]);
     await hostButton("Ed25519 키", "접속");
@@ -361,6 +660,8 @@ try {
   sshd?.kill("SIGKILL");
   fake.close();
   web.close();
+  updates.closeAllConnections();
+  updates.close();
   try { run("pkill", ["-KILL", "-u", USER]); } catch {}
   try { run("userdel", ["-rf", USER], { stdio: "ignore" }); } catch {}
   rmSync(tmp, { recursive: true, force: true });

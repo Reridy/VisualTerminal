@@ -6,14 +6,47 @@ export interface Host {
   address: string;
   port: number;
   user: string;
-  auth: "password" | "key";
+  auth: "password" | "key" | "stored";
   keyPath: string;
+  keyId: string;
 }
 
 export interface AppError {
   code: string;
   message: string;
   hostKey?: { algorithm: string; fingerprint: string; key: string };
+}
+
+export interface KeyInfo {
+  id: string;
+  name: string;
+  algorithm: string;
+  fingerprint: string;
+  publicKey: string;
+}
+
+export interface FileEntry {
+  name: string;
+  isDir: boolean;
+  isLink: boolean;
+  size: number;
+  modified: number | null;
+  usable: boolean;
+}
+
+export interface Outcome {
+  files: number;
+  failed: { name: string; message: string }[];
+  cancelled: boolean;
+}
+
+export type Direction = "upload" | "download";
+export type Progress = { done: number; total: number; name: string };
+
+export interface UpdateStatus {
+  current: string;
+  supported: boolean;
+  available: { version: string; notes: string } | null;
 }
 
 export type Closed = { kind: "exited" | "lost" };
@@ -49,4 +82,38 @@ export const api = {
     invoke<void>("resize", { sessionId, cols, rows }),
   seen: (sessionId: string, bytes: number) => invoke<void>("seen", { sessionId, bytes }),
   disconnect: (sessionId: string) => invoke<void>("disconnect", { sessionId }),
+
+  listKeys: () => invoke<KeyInfo[]>("list_keys"),
+  generateKey: (name: string) => invoke<KeyInfo>("generate_key", { name }),
+  importKeyFromClipboard: (name: string) => invoke<KeyInfo>("import_key_from_clipboard", { name }),
+  deleteKey: (id: string) => invoke<void>("delete_key", { id }),
+  installKeyCommand: (id: string) => invoke<string>("install_key_command", { id }),
+  installKey: (sessionId: string, id: string) => invoke<void>("install_key", { sessionId, id }),
+
+  listFiles: (sessionId: string, path: string | null) =>
+    invoke<{ path: string; entries: FileEntry[] }>("list_files", { sessionId, path }),
+  makeDir: (sessionId: string, dir: string, name: string) =>
+    invoke<void>("make_dir", { sessionId, dir, name }),
+  renameFile: (sessionId: string, dir: string, from: string, to: string) =>
+    invoke<void>("rename_file", { sessionId, dir, from, to }),
+  deleteFiles: (sessionId: string, dir: string, names: string[]) =>
+    invoke<Outcome>("delete_files", { sessionId, dir, names }),
+  transferConflicts: (sessionId: string, direction: Direction, dir: string, names: string[]) =>
+    invoke<string[]>("transfer_conflicts", { sessionId, direction, dir, names }),
+  transfer: (
+    args: {
+      sessionId: string;
+      transferId: string;
+      direction: Direction;
+      dir: string;
+      items: string[];
+      overwrite: boolean;
+    },
+    onProgress: (p: Progress) => void,
+  ) => invoke<Outcome>("transfer", { ...args, onProgress: new Channel<Progress>(onProgress) }),
+  cancelTransfer: (transferId: string) => invoke<void>("cancel_transfer", { transferId }),
+
+  checkUpdate: () => invoke<UpdateStatus>("check_update"),
+  installUpdate: (onProgress: (percent: number) => void) =>
+    invoke<void>("install_update", { onProgress: new Channel<number>(onProgress) }),
 };

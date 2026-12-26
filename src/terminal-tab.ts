@@ -2,6 +2,8 @@ import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import { api, toAppError, type AppError, type Host } from "./api";
 import { button, confirmDanger, el, notify, showDialog } from "./dom";
+import { FilePane } from "./file-pane";
+import { installKey } from "./keys";
 
 type State = "connecting" | "connected" | "closed";
 
@@ -15,6 +17,8 @@ export class TerminalTab {
   readonly tab: HTMLElement;
   readonly panel: HTMLElement;
   private readonly tabButton: HTMLButtonElement;
+  private readonly files = new FilePane();
+  private readonly tools: HTMLElement;
   private readonly banner = el("div", { className: "banner", hidden: true });
   private readonly term = new Terminal({
     fontFamily: '"Cascadia Mono", Consolas, "D2Coding", "Malgun Gothic", "Noto Sans Mono CJK KR", monospace',
@@ -52,7 +56,18 @@ export class TerminalTab {
 
     const screen = el("div", { className: "screen" });
     this.banner.setAttribute("role", "status");
-    this.panel = el("section", { className: "panel" }, this.banner, screen);
+    const toggleFiles = button("파일", () => this.toggleFiles(toggleFiles), "toggle");
+    this.tools = el(
+      "div",
+      { className: "tools", hidden: true },
+      toggleFiles,
+      button("서버에 SSH 키 등록", () => {
+        if (this.sessionId) void installKey(this.sessionId, `${this.host.user}@${this.host.address}`);
+      }),
+    );
+    this.setFilesOpen(toggleFiles, true);
+    const workspace = el("div", { className: "workspace" }, this.files.element, this.files.splitter, screen);
+    this.panel = el("section", { className: "panel" }, this.banner, this.tools, workspace);
 
     this.term.loadAddon(this.fitAddon);
     this.term.onData((data) => {
@@ -70,6 +85,29 @@ export class TerminalTab {
       this.fit();
       void this.connect();
     });
+  }
+
+  private toggleFiles(toggle: HTMLButtonElement) {
+    this.setFilesOpen(toggle, this.files.element.hidden === true);
+    this.fit();
+  }
+
+  private setFilesOpen(toggle: HTMLButtonElement, open: boolean) {
+    this.files.element.hidden = this.files.splitter.hidden = !open;
+    toggle.setAttribute("aria-pressed", String(open));
+  }
+
+  get connected() {
+    return this.state === "connected";
+  }
+
+  /** 창에 파일을 끌어다 놓았을 때 main.ts가 부른다. */
+  dropFiles(paths: string[]) {
+    void this.files.upload(paths);
+  }
+
+  highlightDrop(on: boolean) {
+    this.files.element.classList.toggle("dropping", on && this.connected);
   }
 
   setActive(active: boolean) {
@@ -116,6 +154,7 @@ export class TerminalTab {
     this.tabButton.title = `${this.host.user}@${this.host.address} · ${STATE_TEXT[state]}`;
     this.banner.hidden = !message;
     this.banner.classList.toggle("problem", state === "closed");
+    this.tools.hidden = state !== "connected";
     this.banner.replaceChildren(el("span", {}, message), ...actions);
     this.fit();
   }
@@ -170,6 +209,7 @@ export class TerminalTab {
         closed: ({ kind }) => {
           closed = true;
           this.sessionId = null;
+          this.files.detach();
           if (id) void api.disconnect(id);
           if (this.disposed) return;
           this.fail(
@@ -187,6 +227,7 @@ export class TerminalTab {
     }
     this.sessionId = sessionId;
     this.setState("connected");
+    this.files.attach(sessionId);
     // 접속하는 동안 창 크기가 바뀌었을 수 있다.
     void api.resize(sessionId, this.term.cols, this.term.rows);
     if (!this.panel.hidden) this.term.focus();
@@ -274,7 +315,7 @@ export class TerminalTab {
     if (this.state === "connected") {
       const ok = await confirmDanger(
         `${this.host.name} 접속을 끊을까요?`,
-        "이 터미널에서 실행 중인 작업도 함께 종료됩니다.",
+        "이 터미널에서 실행 중인 작업과 파일 전송도 함께 중단됩니다.",
         "접속 끊기",
       );
       if (!ok) return;

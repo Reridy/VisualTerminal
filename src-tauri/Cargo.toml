@@ -1,6 +1,6 @@
 [package]
 name = "visual-terminal"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [build-dependencies]
@@ -11,7 +11,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
-tokio = { version = "1", features = ["net", "sync", "time", "macros", "rt"] }
+tokio = { version = "1", features = ["net", "sync", "time", "macros", "rt", "fs", "io-util"] }
 uuid = { version = "1", features = ["v4"] }
 russh = { version = "0.67", default-features = false, features = [
     # 기본값에서 aws-lc-rs만 ring으로 바꿨다. Windows에서 cmake/nasm 없이 빌드된다.
@@ -19,6 +19,14 @@ russh = { version = "0.67", default-features = false, features = [
     "kex-dh", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-rsa", "key-encryption",
 ] }
 keyring = { version = "3", default-features = false, features = ["windows-native", "linux-native"] }
+# raw-string: UTF-8이 아닌 파일 이름을 변형하지 않고 그대로 다룬다.
+russh-sftp = { version = "4", features = ["raw-string"] }
+tauri-plugin-updater = "2.14.1"
+arboard = { version = "3", default-features = false }
+base64 = "0.23.1"
+ring = "0.17.14"
+zeroize = "1.9.2"
+futures-util = "0.3.34"
 
 [dev-dependencies]
 tempfile = "3"

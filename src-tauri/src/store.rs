@@ -11,7 +11,10 @@ use crate::error::{AppError, Result};
 #[serde(rename_all = "lowercase")]
 pub enum AuthKind {
     Password,
+    /// 내 PC의 키 파일
     Key,
+    /// 앱에 보관한 키(keys.rs)
+    Stored,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -27,6 +30,8 @@ pub struct Host {
     pub auth: AuthKind,
     #[serde(default)]
     pub key_path: String,
+    #[serde(default)]
+    pub key_id: String,
 }
 
 impl Host {
@@ -47,6 +52,9 @@ impl Host {
         if self.auth == AuthKind::Key && self.key_path.is_empty() {
             return invalid("SSH 키 파일을 선택해 주세요.");
         }
+        if self.auth == AuthKind::Stored && self.key_id.is_empty() {
+            return invalid("앱에 보관한 SSH 키를 골라 주세요.");
+        }
         if self.name.is_empty() {
             self.name = self.address.clone();
         }
@@ -59,6 +67,7 @@ impl Host {
             && self.user == other.user
             && self.auth == other.auth
             && self.key_path == other.key_path
+            && self.key_id == other.key_id
     }
 }
 
@@ -182,6 +191,7 @@ mod tests {
             user: "me".into(),
             auth: AuthKind::Password,
             key_path: String::new(),
+            key_id: String::new(),
         }
     }
 
@@ -213,6 +223,7 @@ mod tests {
             Host { user: "".into(), ..host() },
             Host { port: 0, ..host() },
             Host { auth: AuthKind::Key, ..host() },
+            Host { auth: AuthKind::Stored, ..host() },
         ] {
             assert_eq!(store.save_host(bad).unwrap_err().code, "invalid");
         }
