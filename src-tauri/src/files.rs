@@ -148,7 +148,7 @@ pub async fn write_error(sftp: &SftpSession, path: &SftpString, e: std::io::Erro
 }
 
 /// 화면이 준 이름은 한 단계 이름이어야 한다.
-fn check_name(name: &str) -> Result<&str> {
+pub fn check_name(name: &str) -> Result<&str> {
     let name = name.trim();
     if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
         return Err(AppError::new("invalid", "이름에는 / 를 쓸 수 없고, 비워 둘 수 없습니다."));
@@ -156,7 +156,7 @@ fn check_name(name: &str) -> Result<&str> {
     Ok(name)
 }
 
-async fn lstat(sftp: &SftpSession, path: &SftpString) -> Result<Option<Metadata>> {
+pub async fn lstat(sftp: &SftpSession, path: &SftpString) -> Result<Option<Metadata>> {
     match sftp.symlink_metadata(path).await {
         Ok(m) => Ok(Some(m)),
         Err(e) if status(&e) == Some(StatusCode::NoSuchFile) => Ok(None),
@@ -233,7 +233,7 @@ pub async fn delete(sftp: &SftpSession, dir: &str, names: &[String]) -> Result<O
     Ok(outcome)
 }
 
-async fn delete_one(sftp: &SftpSession, path: SftpString) -> Result<usize> {
+pub async fn delete_one(sftp: &SftpSession, path: SftpString) -> Result<usize> {
     let meta = sftp.symlink_metadata(&path).await.map_err(explain)?;
     if !meta.is_dir() {
         return sftp.remove_file(&path).await.map_err(explain).map(|()| 1);

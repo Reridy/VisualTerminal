@@ -195,10 +195,10 @@ const waitTransfer = async (part, timeout = 30000) => {
 
 // ---------- 시험 ----------
 const results = [];
-// E2E_ONLY=편집 처럼 주면 이름이 맞는 시험만 한다. 앞선 시험에 기대지 않는 묶음(편집)에만 쓸 수 있다.
+// E2E_ONLY=편집 처럼 주면 이름이 맞는 시험만 한다. 앞선 시험에 기대지 않는 묶음(탐색, 편집)에만 쓸 수 있다.
 const only = process.env.E2E_ONLY;
 async function test(name, fn) {
-  if (only && !name.includes(only)) return;
+  if (only && !name.match(only)) return;
   const start = Date.now();
   try {
     await fn();
@@ -412,6 +412,12 @@ try {
   });
 
   // ---------- 조각 2 ----------
+  const key = async (...held) => s("POST", "/actions", { actions: [{ type: "key", id: "kb", actions: [
+    ...held.map((value) => ({ type: "keyDown", value })), ...held.toReversed().map((value) => ({ type: "keyUp", value })),
+  ] }] });
+  const CTRL = "\uE009", SHIFT = "\uE008", ALT = "\uE00A", HOME = "\uE011", DELETE = "\uE017", ENTER = "\uE007";
+  const [F2, F5, UP, DOWN, LEFT, RIGHT] = ["\uE032", "\uE035", "\uE013", "\uE015", "\uE012", "\uE014"];
+  const list = `${files} > .list`;
   const asUser = (command) => run("su", [USER, "-c", command]);
   await test("파일 1: 폴더 이동, 정렬 정보, 숨김 파일 켜고 끄기", async () => {
     asUser("mkdir -p ~/work/안쪽 && echo hi > ~/work/안쪽/a.txt && ln -s ~/work ~/work-link && touch \"$(printf '/home/vt-e2e/work/bad\\377name')\"");
@@ -450,10 +456,11 @@ try {
     // 폴더 안의 링크가 가리키는 바깥 파일은 지워지면 안 된다.
     asUser("cd ~/work/지울* && mkdir -p x/y && touch x/y/z && ln -s ~/work/안쪽 out && ln -s ~/work/안쪽/a.txt out.txt");
     await clickRow("지울 폴더");
-    await click("삭제", files);
+    await js("document.querySelector(arguments[0]).focus()", list);
+    await key(SHIFT, DELETE);
     await waitText("dialog", `rm -r '${home}/work/지울 폴더'`);
     await shot("6-delete");
-    await click("삭제", "dialog");
+    await click("영구 삭제", "dialog");
     await until("삭제됨", () => !existsSync(`${home}/work/지울 폴더`));
     assert.ok(existsSync(`${home}/work/안쪽/a.txt`), "링크 바깥 파일은 남아야 한다");
   });
@@ -754,10 +761,6 @@ try {
   const editor = ".panel:not([hidden]) .cm-content";
   const status = ".panel:not([hidden]) [role=status]";
   const write = async (value) => s("POST", `/element/${await until("편집기", () => find(editor))}/value`, { text: value });
-  const key = async (...held) => s("POST", "/actions", { actions: [{ type: "key", id: "kb", actions: [
-    ...held.map((value) => ({ type: "keyDown", value })), ...held.toReversed().map((value) => ({ type: "keyUp", value })),
-  ] }] });
-  const CTRL = "\uE009", HOME = "\uE011";
   const top = async () => { await until("편집기", () => find(editor)); await js("document.querySelector(arguments[0]).focus()", editor); await key(CTRL, HOME); };
   const save = () => key(CTRL, "s");
   const toFiles = () => js("[...document.querySelectorAll('.tab:not(.document) .tab-name')].pop().click()");
@@ -765,8 +768,12 @@ try {
   /** 앞 시험이 실패해 앱을 새로 띄웠으면 다시 접속한다. */
   const browse = async (path) => {
     if (await js("return !document.querySelector('.tab')")) {
+      if (!(await text("#hosts")).includes("편집 서버")) await addHost({ name: "편집 서버", key: userKeys.plain });
       await hostButton("편집 서버", "접속");
-      await waitScreen("$");
+      await until("접속", async () => {
+        if ((await text("dialog")).includes("처음 접속하는 서버")) await click("지문 저장하고 접속", "dialog");
+        return (await screen()).includes("$");
+      });
     } else await toFiles();
     await goTo(path);
   };
@@ -774,15 +781,281 @@ try {
   const closeWindow = () => js("window.__TAURI_INTERNALS__.invoke('plugin:event|emit', { event: 'tauri://close-requested' })");
   const openedFiles = () => (existsSync(`${tmp}/opened`) ? readFileSync(`${tmp}/opened`, "utf8").trim().split("\n") : []);
 
+  // ---------- 조각 5 ----------
+  const lab = `${home}/lab`;
+  const message = `${files} > .status`;
+  const inMenu = async (label) => {
+    const item = await until(`메뉴의 '${label}'`, () =>
+      js("return [...document.querySelectorAll('.menu button')].find(b => b.querySelector('span').textContent === arguments[0]) ?? null", label));
+    await s("POST", `/element/${Object.values(item)[0]}/click`, {});
+  };
+  const rowNames = () => js("return [...document.querySelectorAll(arguments[0] + ' tbody tr')].map(r => r.dataset.name)", files);
+  const selectedNames = () => js("return [...document.querySelectorAll(arguments[0] + ' tbody tr.selected')].map(r => r.dataset.name)", files);
+  const press = async (...held) => { await js("document.querySelector(arguments[0]).focus()", list); await key(...held); };
+  // WebKitWebDriver는 오른쪽 단추를 뗄 때 왼쪽 단추를 뗀 것으로 보내 클릭이 더 생긴다. 그래서 이벤트를 직접 보낸다.
+  const rightClick = (name) => js(`
+    const list = document.querySelector(arguments[0]);
+    const row = [...list.querySelectorAll("tbody tr")].find(r => r.dataset.name === arguments[1]);
+    const target = row?.querySelector("button") ?? list;
+    const box = target.getBoundingClientRect();
+    target.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, clientX: box.x + 40, clientY: box.y + 10 }));
+  `, list, name ?? null);
+  async function dragTo(name, target, held) {
+    const row = (n) => js("return [...document.querySelectorAll(arguments[0] + ' tbody tr')].find(r => r.dataset.name === arguments[1]).querySelector('button')", files, n);
+    const [from, to] = [await row(name), await row(target)];
+    if (held) await s("POST", "/actions", { actions: [{ type: "key", id: "kb", actions: [{ type: "keyDown", value: held }] }] });
+    await s("POST", "/actions", { actions: [{ type: "pointer", id: "mouse", actions: [
+      { type: "pointerMove", origin: from, x: 0, y: 0 }, { type: "pointerDown", button: 0 },
+      { type: "pointerMove", origin: from, x: 20, y: 3, duration: 50 }, { type: "pointerMove", origin: to, x: 0, y: 0, duration: 50 },
+    ] }] });
+    if (!held) await shot("11-drag");
+    await s("POST", "/actions", { actions: [{ type: "pointer", id: "mouse", actions: [{ type: "pointerUp", button: 0 }] }] });
+    if (held) await s("POST", "/actions", { actions: [{ type: "key", id: "kb", actions: [{ type: "keyUp", value: held }] }] });
+  }
+
+  await test("탐색 1: 복사·잘라내기·붙여넣기와 같은 이름 처리", async () => {
+    asUser("mkdir -p ~/lab/dst/폴더 ~/lab/폴더/안 && cd ~/lab && echo a > a.txt && echo b > '비 고.txt' && echo in > 폴더/안/in.txt && echo keep > dst/폴더/keep && echo old > dst/a.txt && ln -s /etc/hostname link && chmod 750 a.txt");
+    await browse(lab);
+    await clickRow("a.txt");
+    await press(CTRL, "c");
+    await press(CTRL, "v");
+    await waitText(`${files} tbody`, "a - 복사본.txt");
+    assert.equal(statSync(`${lab}/a - 복사본.txt`).mode & 0o777, 0o750);
+    await press(CTRL, "a");
+    await rightClick("폴더");
+    await shot("11-menu");
+    assert.equal((await selectedNames()).length, 6, "오른쪽 클릭이 여러 개 선택을 풀면 안 된다");
+    await inMenu("복사");
+    await goTo(`${lab}/dst`);
+    // 폴더를 자기 안으로 복사하는 것만 실패하고 나머지는 된다.
+    await rightClick();
+    await inMenu("붙여넣기");
+    await waitText("dialog", "같은 이름이 이미 있습니다");
+    await shot("11-conflict");
+    await click("계속", "dialog");
+    await waitText("dialog .failures", "그 폴더 안으로");
+    await click("닫기", "dialog");
+    await until("복사됨", async () => (await rowNames()).includes("a (2).txt"));
+    assert.equal(readFileSync(`${lab}/dst/a.txt`, "utf8"), "old\n");
+    assert.equal(readFileSync(`${lab}/dst/a (2).txt`, "utf8"), "a\n");
+    assert.equal(readFileSync(`${lab}/dst/폴더 (2)/안/in.txt`, "utf8"), "in\n");
+    assert.ok(lstatSync(`${lab}/dst/link`).isSymbolicLink());
+    // 덮어쓰며 옮기기: 파일은 바뀌고 폴더는 합쳐진다.
+    await goTo(lab);
+    await clickRow("폴더");
+    await press(SHIFT, DOWN);
+    assert.deepEqual(await selectedNames(), ["폴더", "dst"]);
+    await clickRow("폴더");
+    await press(CTRL, "x");
+    await until("흐리게", () => js("return !!document.querySelector(arguments[0] + ' tr.cut')", files));
+    await goTo(`${lab}/dst`);
+    await press(CTRL, "v");
+    await waitText("dialog", "같은 이름이 이미 있습니다");
+    await s("POST", `/element/${await find("dialog [value=overwrite]")}/click`, {});
+    await click("계속", "dialog");
+    await waitText(message, "1개를 옮겼습니다");
+    assert.ok(!existsSync(`${lab}/폴더`));
+    assert.deepEqual(readdirSync(`${lab}/dst/폴더`).sort(), ["keep", "안"]);
+    await waitText(`${files} .shown-command`, `mv ${"'"}${lab}/폴더${"'"} ${lab}/dst`);
+  });
+
+  await test("탐색 1: 끌어서 폴더로 옮기고, Ctrl을 누르면 복사한다", async () => {
+    asUser("rm -rf ~/lab2; mkdir -p ~/lab2/box && cd ~/lab2 && touch one two");
+    await browse(`${home}/lab2`);
+    await dragTo("one", "box");
+    await until("이동", () => existsSync(`${home}/lab2/box/one`) && !existsSync(`${home}/lab2/one`));
+    await until("목록", async () => !(await rowNames()).includes("one"));
+    await dragTo("two", "box", CTRL);
+    await until("복사", () => existsSync(`${home}/lab2/box/two`));
+    // 같은 폴더를 가리키는 링크에 덮어쓰며 옮겨도 원본이 지워지지 않는다.
+    asUser("echo data > ~/lab2/two && ln -s . ~/lab2/self");
+    await press(F5);
+    await waitText(`${files} tbody`, "self");
+    await dragTo("two", "self");
+    await waitText("dialog", "같은 이름이 이미 있습니다");
+    await s("POST", `/element/${await find("dialog [value=overwrite]")}/click`, {});
+    await click("계속", "dialog");
+    await waitText("dialog .failures", "원본과 대상이 같은 파일");
+    await click("닫기", "dialog");
+    assert.equal(readFileSync(`${home}/lab2/two`, "utf8"), "data\n");
+    await sleep(300);
+    assert.ok(existsSync(`${home}/lab2/two`));
+    // 옮기는 동작이 폴더를 열거나 파일을 여는 클릭으로 이어지지 않는다.
+    assert.equal(await js("return document.querySelector(arguments[0] + ' [name=path]').value", files), `${home}/lab2`);
+  });
+
+  await test("탐색 1: 다른 디스크로도 옮겨지고, 취소하면 반쪽 파일이 남지 않는다", async () => {
+    const disk = join(tmp, "disk");
+    mkdirSync(disk);
+    run("mount", ["-t", "tmpfs", "-o", `size=4M,uid=${uid}`, "tmpfs", disk]);
+    try {
+      asUser("rm -rf ~/lab3; mkdir -p ~/lab3/d && cd ~/lab3 && echo x > d/x && ln -s x d/l && echo slow > slow.txt && head -c 6000000 /dev/urandom > big.bin");
+      const move = async (name) => {
+        await browse(`${home}/lab3`);
+        await clickRow(name);
+        await press(CTRL, "x");
+        await goTo(disk);
+        await press(CTRL, "v");
+      };
+      await move("d");
+      await waitText(message, "1개를 옮겼습니다");
+      assert.ok(!existsSync(`${home}/lab3/d`) && lstatSync(`${disk}/d/l`).isSymbolicLink());
+      await move("big.bin");
+      await waitText("dialog .failures", "디스크가 가득 찼습니다");
+      await click("닫기", "dialog");
+      assert.deepEqual(readdirSync(disk), ["d"]);
+      assert.equal(statSync(`${home}/lab3/big.bin`).size, 6000000);
+      // 취소할 틈이 있도록 느린 cp를 흉내 낸다.
+      writeFileSync("/usr/local/bin/cp", '#!/bin/sh\nfor last; do :; done\necho half > "$last"\nsleep 20\n', { mode: 0o755 });
+      await move("slow.txt");
+      await waitText(`${files} .transfers`, "slow.txt 옮기기 중");
+      assert.ok(readdirSync(disk).some((n) => n.startsWith(".vt-")));
+      await click("취소", `${files} .transfers`);
+      await waitText(message, "취소했습니다");
+      assert.deepEqual(readdirSync(disk), ["d"]);
+      assert.equal(readFileSync(`${home}/lab3/slow.txt`, "utf8"), "slow\n");
+      assert.throws(() => run("pgrep", ["-u", USER, "-r", "R,S,D", "-x", "sleep"]), "서버의 복사 명령도 멈춰야 한다");
+      await js("for (const b of document.querySelectorAll('.transfer button')) b.click()");
+      // 다른 디스크의 파일은 휴지통으로 옮길 수 없다고 알려준다.
+      await clickRow("d");
+      await press(DELETE);
+      await waitText("dialog .failures", "휴지통으로 옮길 수 없는 위치");
+      await click("닫기", "dialog");
+      assert.ok(existsSync(`${disk}/d/x`));
+      await goTo(home);
+    } finally {
+      rmSync("/usr/local/bin/cp", { force: true });
+      run("umount", ["-l", disk]);
+    }
+  });
+
+  await test("탐색 2: 휴지통으로 보내고, 복원하고, 비운다", async () => {
+    asUser("rm -rf ~/bin ~/.local/share/Trash; mkdir -p ~/bin/sub/속 && cd ~/bin && echo 1 > '한 글.txt' && echo 2 > b && echo 3 > sub/속/c");
+    await browse(`${home}/bin`);
+    await press(CTRL, "a");
+    await press(DELETE);
+    await waitText(message, "3개를 휴지통으로 옮겼습니다");
+    assert.deepEqual(readdirSync(`${home}/bin`), []);
+    asUser("echo again > ~/bin/b");
+    await press(F5);
+    await clickRow("b");
+    await press(DELETE);
+    await waitText(message, "1개를 휴지통으로 옮겼습니다");
+    assert.match(readFileSync(`${home}/.local/share/Trash/info/한 글.txt.trashinfo`, "utf8"), /^\[Trash Info\]\nPath=\/home\/vt-e2e\/bin\/%ED%95%9C%20%EA%B8%80\.txt\nDeletionDate=\d{4}-\d\d-\d\dT/);
+    assert.equal(statSync(`${home}/.local/share/Trash`).mode & 0o777, 0o700);
+    rmSync(`${home}/bin`, { recursive: true }); // 원래 폴더가 없어졌어도 복원된다
+    await click("휴지통", files);
+    await waitText("dialog .status", "4개");
+    await shot("11-trash");
+    const pick = (id) => js("const b = document.querySelector(`dialog tbody [value=\"${arguments[0]}\"]`); b.click()", id);
+    for (const id of ["한 글.txt", "sub", "b"]) await pick(id);
+    await click("복원", "dialog");
+    await waitText("dialog .status", "3개 복원함");
+    assert.equal(readFileSync(`${home}/bin/sub/속/c`, "utf8"), "3\n");
+    assert.equal(readFileSync(`${home}/bin/b`, "utf8"), "2\n");
+    await pick("b.2");
+    await click("복원", "dialog");
+    await waitText("dialog .failures", "원래 위치에 같은 이름이 있습니다");
+    await click("닫기", "dialog");
+    await click("휴지통 비우기", "dialog");
+    await click("영구 삭제", "dialog:last-of-type");
+    await waitText("dialog .status", "1개 영구 삭제함");
+    assert.deepEqual(readdirSync(`${home}/.local/share/Trash/files`), []);
+    assert.deepEqual(readdirSync(`${home}/.local/share/Trash/info`), []);
+    await click("닫기", "dialog");
+    assert.equal(readFileSync(`${home}/bin/b`, "utf8"), "2\n");
+  });
+
+  await test("탐색 3: 뒤로·앞으로와 단축키", async () => {
+    asUser("rm -rf ~/nav; mkdir -p ~/nav/a/b && touch ~/nav/f1 ~/nav/f2");
+    const at = (path) => until(path, () => js("return document.querySelector(arguments[0] + ' [name=path]').value === arguments[1]", files, path));
+    await browse(`${home}/nav`);
+    await press(DOWN);
+    await press(ENTER);
+    await at(`${home}/nav/a`);
+    await clickRow("b", 2);
+    await at(`${home}/nav/a/b`);
+    await press(ALT, LEFT);
+    await at(`${home}/nav/a`);
+    await click("뒤로");
+    await at(`${home}/nav`);
+    await press(ALT, RIGHT);
+    await at(`${home}/nav/a`);
+    await press("\uE003");
+    await at(`${home}/nav`);
+    assert.ok(await js("return document.querySelector(arguments[0] + ' [aria-label=앞으로]').disabled", files), "새 길로 가면 앞으로는 비워진다");
+    await clickRow("f1");
+    await press(F2);
+    await type("dialog [name=fileName]", "g1");
+    await click("변경", "dialog");
+    await until("이름 변경", () => existsSync(`${home}/nav/g1`));
+    await js("window.__alive = true");
+    asUser("touch ~/nav/new");
+    await press(F5);
+    await waitText(`${files} tbody`, "new");
+    // 목록 밖에서 눌러도 앱이 통째로 새로 고쳐지지 않는다.
+    await js("document.querySelector('#add-host').focus()");
+    await key(F5);
+    await key(CTRL, "r");
+    await sleep(500);
+    assert.ok(await js("return window.__alive === true"));
+  });
+
+  await test("탐색 4: 현재 폴더 아래에서 이름으로 찾는다", async () => {
+    asUser("rm -rf ~/find; mkdir -p ~/find/깊은/곳 ~/find/.숨은 && cd ~/find && touch 깊은/곳/보고서-1.txt 깊은/REPORT.md 'a*b' axb .숨은/보고서-2.txt && mkdir 보고서");
+    await browse(`${home}/find`);
+    const search = async (query) => {
+      await type(`${files} [name=search]`, query);
+      await click("검색", files);
+      await waitText(message, `'${query}' 검색`);
+      return (await rowNames()).sort();
+    };
+    assert.deepEqual(await search("report"), ["깊은/REPORT.md"]);
+    assert.deepEqual(await search("a*b"), ["a*b"], "별표는 글자 그대로 찾는다");
+    assert.deepEqual(await search("보고서"), ["깊은/곳/보고서-1.txt", "보고서"].sort());
+    await waitText(message, "숨김 1개");
+    await shot("11-search");
+    await rightClick("깊은/곳/보고서-1.txt");
+    await inMenu("파일 위치로 이동");
+    await until("위치", async () => (await selectedNames())[0] === "보고서-1.txt");
+    assert.equal(await js("return document.querySelector(arguments[0] + ' [name=path]').value", files), `${home}/find/깊은/곳`);
+  });
+
+  await test("탐색 5: 속성에서 정보를 보고 권한을 바꾼다", async () => {
+    asUser("rm -rf ~/prop; mkdir -p ~/prop/d && cd ~/prop && head -c 2048 /dev/zero > d/x && echo '#!/bin/sh' > run.sh && chmod 2644 run.sh && ln -s run.sh ln");
+    await browse(`${home}/prop`);
+    await rightClick("run.sh");
+    await inMenu("속성");
+    await waitText("dialog", USER);
+    await click("권한 적용", "dialog"); // 바꾸지 않으면 그대로다
+    assert.equal(statSync(`${home}/prop/run.sh`).mode & 0o7777, 0o2644);
+    await clickRow("run.sh");
+    await press(ALT, ENTER);
+    await s("POST", `/element/${await until("소유자 실행", () => find("dialog [aria-label='소유자 실행']"))}/click`, {});
+    await waitText("dialog .command", `chmod 2744 ${home}/prop/run.sh`);
+    await shot("11-properties");
+    await click("권한 적용", "dialog");
+    await waitText(message, "권한을 바꿨습니다");
+    assert.equal(statSync(`${home}/prop/run.sh`).mode & 0o7777, 0o2744);
+    for (const [name, part] of [["ln", "링크의 권한은 바꿀 수 없습니다"], ["d", "안의 내용 포함"]]) {
+      await clickRow(name);
+      await press(ALT, ENTER);
+      await waitText("dialog", part);
+      await click(name === "ln" ? "닫기" : "취소", "dialog");
+    }
+    await goTo("/etc");
+    await clickRow("hostname");
+    await press(ALT, ENTER);
+    await waitText("dialog", "내 파일이 아니라서");
+    await click("닫기", "dialog");
+    await goTo(home);
+  });
+
   await test("편집 1: 더블클릭으로 열어 한글을 고치고, 권한과 형식을 지키며 저장한다", async () => {
     asUser("mkdir -p ~/docs && cd ~/docs && printf '# 제목\\n둘째 줄\\n' > memo.md && chmod 640 memo.md && ln -s memo.md link.md");
     writeFileSync(`${home}/docs/win.txt`, Buffer.concat([Buffer.from("a\r\n"), Buffer.from([0xc7, 0xd1, 0xb1, 0xdb]), Buffer.from("\r\n")]));
     chownSync(`${home}/docs/win.txt`, uid, uid);
-    await addHost({ name: "편집 서버", key: userKeys.plain });
-    await hostButton("편집 서버", "접속");
-    if (only) await click("지문 저장하고 접속", "dialog");
-    await waitScreen("$");
-    await goTo(`${home}/docs`);
+    await browse(`${home}/docs`);
     await clickRow("link.md", 2);
     await waitText(editor, "둘째 줄");
     await top();

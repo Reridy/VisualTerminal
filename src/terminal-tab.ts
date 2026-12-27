@@ -70,7 +70,7 @@ export class TerminalTab implements Tab {
 
     const terminal = el("div", { className: "screen" });
     this.banner.setAttribute("role", "status");
-    this.files = new FilePane((path) => actions.openFile(this.host, path));
+    this.files = new FilePane(host.id, (path) => actions.openFile(this.host, path));
     this.screens = new ScreenPane(
       (chosen, from) => actions.openScreen(this.host, chosen, from),
       (text) => {
