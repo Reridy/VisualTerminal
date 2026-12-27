@@ -3,7 +3,7 @@ import { Terminal } from "@xterm/xterm";
 import { api, toAppError, type AppError, type Host, type Screen, type TerminalHandlers } from "./api";
 import type { Tab } from "./document-tab";
 import { button, confirmDanger, el, notify, showDialog } from "./dom";
-import { FilePane } from "./file-pane";
+import { Explorer } from "./explorer";
 import { installKey } from "./keys";
 import { ScreenPane } from "./screen-pane";
 
@@ -21,10 +21,11 @@ export class TerminalTab implements Tab {
   readonly tab: HTMLElement;
   readonly panel: HTMLElement;
   private readonly tabButton: HTMLButtonElement;
-  private readonly files: FilePane;
+  private readonly files: Explorer;
   private readonly screens: ScreenPane;
   private readonly toggles: { button: HTMLButtonElement; pane: HTMLElement }[];
   private readonly tools: HTMLElement;
+  private readonly workspace: HTMLElement;
   private readonly banner = el("div", { className: "banner", hidden: true });
   private readonly term = new Terminal({
     fontFamily: '"Cascadia Mono", Consolas, "D2Coding", "Malgun Gothic", "Noto Sans Mono CJK KR", monospace',
@@ -70,7 +71,7 @@ export class TerminalTab implements Tab {
 
     const terminal = el("div", { className: "screen" });
     this.banner.setAttribute("role", "status");
-    this.files = new FilePane(host.id, (path) => actions.openFile(this.host, path));
+    this.files = new Explorer(host.id, (path) => actions.openFile(this.host, path), (on) => this.setWide(on));
     this.screens = new ScreenPane(
       (chosen, from) => actions.openScreen(this.host, chosen, from),
       (text) => {
@@ -91,10 +92,11 @@ export class TerminalTab implements Tab {
         if (this.sessionId) void installKey(this.sessionId, `${this.host.user}@${this.host.address}`);
       }),
     );
-    const workspace = el("div", { className: "workspace" },
+    this.workspace = el("div", { className: "workspace" },
       this.files.element, this.files.splitter, this.screens.element, terminal);
+    this.panel = el("section", { className: "panel" }, this.banner, this.tools, this.workspace);
+
     this.showPane(screen ? null : this.files.element);
-    this.panel = el("section", { className: "panel" }, this.banner, this.tools, workspace);
 
     this.term.loadAddon(this.fitAddon);
     this.term.onData((data) => {
@@ -114,11 +116,25 @@ export class TerminalTab implements Tab {
     });
   }
 
+  /** 터미널을 접고 파일 화면만 넓게 본다. */
+  private setWide(on: boolean) {
+    this.workspace.classList.toggle("wide", on);
+    this.files.widened(on);
+    this.fit();
+    this.focus();
+  }
+
+  private focus() {
+    if (this.workspace.classList.contains("wide")) this.files.focus();
+    else this.term.focus();
+  }
+
   private showPane(shown: HTMLElement | null) {
     for (const { button, pane } of this.toggles) {
       pane.hidden = pane !== shown;
       button.setAttribute("aria-pressed", String(pane === shown));
     }
+    if (shown !== this.files.element && this.workspace.classList.contains("wide")) this.setWide(false);
     this.files.splitter.hidden = this.files.element.hidden;
     if (shown === this.screens.element) void this.screens.refresh();
     this.fit();
@@ -152,7 +168,7 @@ export class TerminalTab implements Tab {
     this.tabButton.setAttribute("aria-selected", String(active));
     if (active) {
       this.fit();
-      this.term.focus();
+      this.focus();
       if (!this.screens.element.hidden) void this.screens.refresh();
     }
   }
@@ -171,7 +187,7 @@ export class TerminalTab implements Tab {
 
   private fit() {
     // 생성자에서도 불리는데, 그때는 아직 터미널이 열리지 않았다.
-    if (this.term.element && !this.panel.hidden) this.fitAddon.fit();
+    if (this.term.element?.offsetParent) this.fitAddon.fit();
   }
 
   /** Ctrl+C는 터미널의 중단 신호라서, 복사·붙여넣기는 Ctrl+Shift+C / V를 쓴다. */
@@ -369,6 +385,7 @@ export class TerminalTab implements Tab {
       if (!ok) return;
     }
     this.disposed = true;
+    this.files.dispose();
     if (this.sessionId) void api.disconnect(this.sessionId);
     this.sessionId = null;
     this.tab.remove();

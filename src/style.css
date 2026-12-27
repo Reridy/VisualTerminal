@@ -140,8 +140,11 @@ fieldset { flex-wrap: wrap; row-gap: 4px; }
 .toggle[aria-pressed="true"] { border-color: var(--accent); }
 .workspace { flex: 1; min-height: 0; display: flex; }
 .workspace .screen { min-width: 160px; }
-.files { width: 46%; min-width: 300px; max-width: calc(100% - 180px); display: flex; flex-direction: column; min-height: 0; background: var(--side); }
-.files.dropping { outline: 2px dashed var(--accent); outline-offset: -4px; }
+.explorer { width: 46%; min-width: 300px; max-width: calc(100% - 180px); display: flex; flex-direction: column; min-height: 0; background: var(--side); }
+.wide .explorer { flex: 1; width: auto !important; max-width: none; }
+.wide > :is(.screen, .splitter) { display: none; }
+.files { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 0; }
+.explorer.dropping { outline: 2px dashed var(--accent); outline-offset: -4px; }
 .splitter { width: 6px; cursor: col-resize; background: var(--line); touch-action: none; }
 .splitter:hover { background: var(--accent); }
 .path { display: flex; gap: 4px; padding: 8px 8px 4px; }
@@ -230,3 +233,54 @@ dialog:has(.trash) { width: min(720px, calc(100vw - 32px)); }
 .trash td:first-child { padding: 0 8px; }
 .trash .name { min-width: 0; }
 .trash td .choice { min-width: 0; }
+
+.explorer-bar { display: flex; align-items: center; gap: 4px; padding: 4px 8px 0; min-width: 0; }
+.explorer-bar > .icon { flex: none; padding: 1px 9px; background: none; border-color: transparent; }
+.folder-tabs { display: flex; gap: 2px; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.folder-tab { display: flex; flex: 0 1 140px; min-width: 56px; border-radius: 6px 6px 0 0; color: var(--muted); }
+.folder-tab.active { background: var(--raised); color: var(--text); }
+.folder-tab button { background: none; border: 0; padding: 3px 4px 3px 9px; font-size: 12.5px; }
+.folder-tab .tab-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; text-align: left; }
+.folder-tab .icon { padding: 3px 8px 3px 2px; }
+.single .folder-tab .icon { display: none; }
+.view-buttons { display: flex; gap: 4px; margin-left: auto; flex: none; }
+.view-buttons button { padding: 1px 7px; font-size: 12.5px; }
+.explorer-body { flex: 1; min-height: 0; display: flex; }
+.folder-panes { flex: 1; min-width: 0; min-height: 0; display: flex; }
+.explorer .transfers { border-top: 1px solid var(--line); }
+.explorer .transfers:empty { display: none; }
+
+.tree { width: 200px; flex: none; overflow: auto; margin-top: 4px; padding: 4px 0 8px; border-right: 1px solid var(--line); border-top: 1px solid var(--line); }
+.tree h3, .preview h3 { margin: 0; font-size: 12.5px; }
+.tree h3 { padding: 6px 10px 2px; color: var(--muted); font-weight: 400; }
+.tree ul { list-style: none; margin: 0; padding: 0; }
+.tree li ul { padding-left: 14px; }
+.tree li > div { display: flex; }
+.tree li > small { display: block; padding: 2px 12px 2px 26px; word-break: keep-all; }
+.tree > ul > li > small { padding-left: 12px; }
+.tree .name { padding: 2px 8px 2px 4px; font-size: 13px; }
+.tree > ul:first-of-type .name { padding-left: 12px; }
+.tree .name:hover { background: var(--raised); }
+.tree .name.current { background: #3d3026; }
+.tree.no-dot .dot { display: none; }
+.twist { flex: none; width: 20px; padding: 0; background: none; border: 0; color: var(--muted); }
+.twist::before { content: "›"; display: inline-block; }
+[aria-expanded="true"] > div > .twist::before { transform: rotate(90deg); }
+.leaf > div > .twist { visibility: hidden; }
+
+.preview { width: 240px; flex: none; display: flex; flex-direction: column; gap: 4px; margin-top: 4px; padding: 10px; overflow: hidden; background: var(--side); border: 0; border-left: 1px solid var(--line); border-top: 1px solid var(--line); }
+.preview h3 { overflow-wrap: anywhere; font-size: 14px; }
+.preview-body { flex: 1; min-height: 0; overflow: auto; margin-top: 6px; display: grid; gap: 8px; align-content: start; justify-items: start; }
+.preview pre { margin: 0; font: 12px/1.5 "Cascadia Mono", Consolas, "D2Coding", "Malgun Gothic", "Noto Sans Mono CJK KR", monospace; user-select: text; }
+.preview img { max-width: 100%; border-radius: 4px; }
+
+.icons thead { display: none; }
+.icons table { display: block; }
+.icons tbody { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 4px; padding: 6px; }
+.icons tr { display: block; border-radius: 6px; overflow: hidden; }
+.icons td { display: none; }
+.icons td:first-child { display: block; height: 100%; }
+.icons .name { padding: 8px 4px; font-size: 12.5px; line-height: 1.35; text-align: center; white-space: normal; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; }
+.icons .name.dir::before, .icons .name.file::before { display: block; margin: 0 auto 6px; }
+.icons .name.dir::before { width: 44px; height: 34px; }
+.icons .name.file::before { width: 28px; height: 34px; border-width: 1.5px; border-radius: 3px; }

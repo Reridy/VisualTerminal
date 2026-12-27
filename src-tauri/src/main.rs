@@ -2,12 +2,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod admin;
+mod archive;
 mod document;
 mod error;
 mod external;
 mod files;
 mod keys;
 mod ops;
+mod preview;
 mod screen;
 mod secrets;
 mod session;
@@ -66,6 +68,16 @@ fn save_host(store: State<Store>, host: Host) -> Result<Host> {
 fn delete_host(store: State<Store>, id: String) -> Result<()> {
     secrets::delete(&id)?;
     store.delete_host(&id)
+}
+
+#[tauri::command]
+fn list_favorites(store: State<Store>, host_id: String) -> Result<Vec<String>> {
+    store.favorites(&host_id)
+}
+
+#[tauri::command]
+fn set_favorite(store: State<Store>, host_id: String, path: String, on: bool) -> Result<Vec<String>> {
+    store.set_favorite(&host_id, &path, on)
 }
 
 #[tauri::command]
@@ -478,6 +490,52 @@ async fn paste_files(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn pack_files(
+    sessions: State<'_, Sessions>,
+    transfers: State<'_, Transfers>,
+    session_id: String,
+    transfer_id: String,
+    dir: String,
+    names: Vec<String>,
+    target: String,
+    format: archive::Format,
+) -> Result<()> {
+    let server = sessions.lease(&session_id)?;
+    let cancel = transfers.start(&transfer_id);
+    let result = archive::pack(&server, &dir, &names, &target, format, &cancel).await;
+    transfers.finish(&transfer_id);
+    result
+}
+
+#[tauri::command]
+async fn unpack_file(
+    sessions: State<'_, Sessions>,
+    transfers: State<'_, Transfers>,
+    session_id: String,
+    transfer_id: String,
+    dir: String,
+    name: String,
+) -> Result<String> {
+    let server = sessions.lease(&session_id)?;
+    let sftp = sessions.sftp(&session_id).await?;
+    let cancel = transfers.start(&transfer_id);
+    let result = archive::unpack(&server, &sftp, &dir, &name, &cancel).await;
+    transfers.finish(&transfer_id);
+    result
+}
+
+#[tauri::command]
+async fn preview_file(
+    sessions: State<'_, Sessions>,
+    session_id: String,
+    path: String,
+    big: bool,
+) -> Result<preview::Preview> {
+    preview::read(&*sessions.sftp(&session_id).await?, &path, big).await
+}
+
+#[tauri::command]
 async fn search_files(
     sessions: State<'_, Sessions>,
     session_id: String,
@@ -554,6 +612,8 @@ fn main() {
             list_hosts,
             save_host,
             delete_host,
+            list_favorites,
+            set_favorite,
             trust_host_key,
             forget_host_key,
             has_saved_secret,
@@ -592,6 +652,9 @@ fn main() {
             transfer,
             cancel_transfer,
             paste_files,
+            pack_files,
+            unpack_file,
+            preview_file,
             search_files,
             file_properties,
             folder_size,

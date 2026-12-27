@@ -45,7 +45,7 @@ else
 fi
 [ "$5" != yes ] || rm -rf -- "$1""#;
 
-fn script(script: &str, args: &[&str]) -> String {
+pub fn script(script: &str, args: &[&str]) -> String {
     let mut command = format!("env LC_ALL=C.UTF-8 sh -c {} sh", shell_quote(script));
     for arg in args {
         command.push(' ');
@@ -54,7 +54,7 @@ fn script(script: &str, args: &[&str]) -> String {
     command
 }
 
-fn failure(output: &RawOutput) -> AppError {
+pub fn failure(output: &RawOutput) -> AppError {
     let detail = output.stderr.trim();
     if detail.contains("No space left") {
         AppError::new("full", "서버의 디스크가 가득 찼습니다.")
@@ -76,7 +76,7 @@ fn numbered(name: &str, is_dir: bool, copy: bool, n: usize) -> String {
     }
 }
 
-async fn free_name(sftp: &SftpSession, dir: &SftpString, name: &str, is_dir: bool, copy: bool) -> Result<String> {
+pub async fn free_name(sftp: &SftpSession, dir: &SftpString, name: &str, is_dir: bool, copy: bool) -> Result<String> {
     for n in 1..1000 {
         let candidate = numbered(name, is_dir, copy, n);
         if lstat(sftp, &join(dir, candidate.as_bytes())).await?.is_none() {

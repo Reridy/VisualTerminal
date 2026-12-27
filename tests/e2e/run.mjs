@@ -168,7 +168,8 @@ async function closeTab(connected) {
 }
 
 // ---------- 파일 화면 ----------
-const files = ".panel:not([hidden]) .files";
+const files = ".panel:not([hidden]) .files:not([hidden])";
+const jobs = ".panel:not([hidden]) .transfers";
 const sha = (path) => createHash("sha256").update(readFileSync(path)).digest("hex");
 async function clickRow(name, times = 1) {
   const el = await until(`'${name}' 파일`, () =>
@@ -189,13 +190,13 @@ async function goTo(path) {
 const drop = (paths) =>
   js("window.__TAURI_INTERNALS__.invoke('plugin:event|emit', { event: 'tauri://drag-drop', payload: { paths: arguments[0], position: { x: 1, y: 1 } } })", paths);
 const waitTransfer = async (part, timeout = 30000) => {
-  await waitText(`${files} .transfers`, part, timeout);
-  await click("지우기", `${files} .transfers`);
+  await waitText(jobs, part, timeout);
+  await click("지우기", jobs);
 };
 
 // ---------- 시험 ----------
 const results = [];
-// E2E_ONLY=편집 처럼 주면 이름이 맞는 시험만 한다. 앞선 시험에 기대지 않는 묶음(탐색, 편집)에만 쓸 수 있다.
+// E2E_ONLY=편집 처럼 주면 이름이 맞는 시험만 한다. 앞선 시험에 기대지 않는 묶음(탐색, 화면, 편집)에만 쓸 수 있다.
 const only = process.env.E2E_ONLY;
 async function test(name, fn) {
   if (only && !name.match(only)) return;
@@ -521,9 +522,9 @@ try {
     run("truncate", ["-s", "3G", huge]);
     await drop([huge]);
     await click("덮어쓰기", "dialog");
-    await waitText(`${files} .transfers`, "MB /");
+    await waitText(jobs, "MB /");
     await shot("6-transfer");
-    await click("취소", `${files} .transfers`);
+    await click("취소", jobs);
     await waitTransfer("취소됨");
     rmSync(huge);
     assert.equal(readFileSync(`${home}/work/secret.txt`, "utf8"), "via link");
@@ -542,13 +543,13 @@ try {
       await drop([big]);
       await waitText("dialog", "디스크 공간이 부족합니다");
       await click("닫기", "dialog");
-      await click("지우기", `${files} .transfers`);
+      await click("지우기", jobs);
       assert.deepEqual(readdirSync(small), []);
       await goTo("/etc");
       await drop([join(tmp, "linked.txt")]);
       await waitText("dialog .failures", "권한이 없습니다");
       await click("닫기", "dialog");
-      await click("지우기", `${files} .transfers`);
+      await click("지우기", jobs);
     } finally {
       run("umount", ["-l", small]);
     }
@@ -908,9 +909,9 @@ try {
       // 취소할 틈이 있도록 느린 cp를 흉내 낸다.
       writeFileSync("/usr/local/bin/cp", '#!/bin/sh\nfor last; do :; done\necho half > "$last"\nsleep 20\n', { mode: 0o755 });
       await move("slow.txt");
-      await waitText(`${files} .transfers`, "slow.txt 옮기기 중");
+      await waitText(jobs, "slow.txt 옮기기 중");
       assert.ok(readdirSync(disk).some((n) => n.startsWith(".vt-")));
-      await click("취소", `${files} .transfers`);
+      await click("취소", jobs);
       await waitText(message, "취소했습니다");
       assert.deepEqual(readdirSync(disk), ["d"]);
       assert.equal(readFileSync(`${home}/lab3/slow.txt`, "utf8"), "slow\n");
@@ -1048,6 +1049,231 @@ try {
     await press(ALT, ENTER);
     await waitText("dialog", "내 파일이 아니라서");
     await click("닫기", "dialog");
+    await goTo(home);
+  });
+
+  // ---------- 조각 6 ----------
+  const bar = ".panel:not([hidden]) .explorer-bar";
+  const tree = ".panel:not([hidden]) .tree";
+  const preview = ".panel:not([hidden]) .preview";
+  const pathNow = () => js("return document.querySelector(arguments[0] + ' [name=path]').value", files);
+  const pathIs = (path) => until(path, async () => (await pathNow()) === path);
+  const pressed = (label) => js("return [...document.querySelectorAll(arguments[0] + ' button')].find(b => b.textContent === arguments[1]).ariaPressed === 'true'", bar, label);
+  const turn = async (label, on) => { if ((await pressed(label)) !== on) await click(label, bar); assert.equal(await pressed(label), on, label); };
+  const twist = (label) => until(`${label} 펼치기`, () => js("const b = [...document.querySelectorAll(arguments[0] + ' .twist')].find(b => b.ariaLabel === arguments[1] + ' 펼치기' && b.offsetParent); b?.click(); return !!b", tree, label));
+  const treeHas = (path) => js("return [...document.querySelectorAll(arguments[0] + ' [data-drop]')].some(b => b.dataset.drop === arguments[1] && b.offsetParent)", tree, path);
+  const inTree = (path) => js("[...document.querySelectorAll(arguments[0] + ' [data-drop]')].find(b => b.dataset.drop === arguments[1]).click()", tree, path);
+  const menuOn = (css, part) => js("const b = [...document.querySelectorAll(arguments[0])].find(b => b.dataset.drop === arguments[1]); const r = b.getBoundingClientRect(); b.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2, clientX: r.x + 20, clientY: r.y + 5 }))", css, part);
+  const folderTabs = () => js("return [...document.querySelectorAll(arguments[0] + ' .folder-tab .tab-name')].map(b => b.textContent)", bar);
+
+  await test("화면 1: 넓게 보기와 폴더 트리로 이동한다", async () => {
+    asUser("rm -rf ~/view; mkdir -p ~/view/가/나/다 ~/view/.숨은 && echo x > ~/view/f.txt");
+    await browse(`${home}/view`);
+    assert.ok(!(await pressed("트리")), "좁으면 옆 칸을 접는다");
+    await click("트리", bar);
+    await until("터미널이 접힘", () => js("return !document.querySelector('.panel:not([hidden]) .screen').offsetParent"));
+    assert.ok(await pressed("넓게"));
+    await twist("view");
+    await until("하위 폴더", () => treeHas(`${home}/view/가`));
+    assert.ok(!(await treeHas(`${home}/view/.숨은`)));
+    await twist("가");
+    await until("더 아래", () => treeHas(`${home}/view/가/나`));
+    await inTree(`${home}/view/가/나`);
+    await pathIs(`${home}/view/가/나`);
+    assert.equal(await js("return document.querySelector(arguments[0] + ' .current').dataset.drop", tree), `${home}/view/가/나`);
+    // 파일 화면에서 만든 폴더가 트리에도 나온다.
+    await inTree(`${home}/view/가`);
+    await pathIs(`${home}/view/가`);
+    await click("새 폴더", files);
+    await type("dialog [name=fileName]", "라");
+    await click("만들기", "dialog");
+    await until("트리에 새 폴더", () => treeHas(`${home}/view/가/라`));
+    // 넓게 본 뒤 돌아와도 터미널이 살아 있고 크기가 맞는다.
+    await click("넓게", bar);
+    await until("터미널", () => js("return !!document.querySelector('.panel:not([hidden]) .screen').offsetParent"));
+    await js("document.querySelector('.panel:not([hidden]) .xterm-helper-textarea').focus()");
+    await keys("clear; echo 살아$((1+1))있다\uE007");
+    await waitScreen("살아2있다");
+  });
+
+  await test("화면 2: 즐겨찾기는 서버에 딸려 있고 앱을 다시 켜도 남는다", async () => {
+    await browse(`${home}/view/가`);
+    await turn("넓게", true);
+    await click("즐겨찾기", files);
+    await waitText(`${tree} ul`, "가");
+    await goTo(`${home}/view`);
+    await rightClick("가"); // 이미 넣은 폴더는 빼는 메뉴가 나온다
+    await until("메뉴", () => js("return !!document.querySelector('.menu')?.textContent.includes('즐겨찾기에서 빼기')"));
+    await key("\uE00C");
+    await closeApp();
+    await openApp();
+    await browse(home);
+    await turn("넓게", true);
+    const favorite = `${tree} > ul:first-of-type [data-drop]`;
+    await until("즐겨찾기", () => js("return document.querySelector(arguments[0])?.dataset.drop === arguments[1]", favorite, `${home}/view/가`));
+    await shot("12-wide");
+    await js("document.querySelector(arguments[0]).click()", favorite);
+    await pathIs(`${home}/view/가`);
+    await menuOn(favorite, `${home}/view/가`);
+    await inMenu("즐겨찾기에서 빼기");
+    await until("빠짐", () => js("return !document.querySelector(arguments[0])", favorite));
+    await until("빈 별", () => js("return document.querySelector(arguments[0] + ' [aria-label=즐겨찾기]').textContent === '☆'", files));
+  });
+
+  await test("화면 3: 폴더 탭을 여러 개 열고, 탭 사이에 옮긴다", async () => {
+    asUser("rm -rf ~/tabs; mkdir -p ~/tabs/a ~/tabs/b && echo 1 > ~/tabs/a/one && echo 2 > ~/tabs/a/two");
+    await browse(`${home}/tabs`);
+    await rightClick("a");
+    await inMenu("새 탭에서 열기");
+    await pathIs(`${home}/tabs/a`);
+    assert.deepEqual(await folderTabs(), ["tabs", "a"]);
+    await clickRow("one");
+    await press(CTRL, "x");
+    await click("tabs", bar);
+    await clickRow("b", 2);
+    await pathIs(`${home}/tabs/b`);
+    await press(CTRL, "v");
+    await waitText(message, "1개를 옮겼습니다");
+    assert.ok(existsSync(`${home}/tabs/b/one`));
+    // 다른 탭의 목록도 따라 바뀐다.
+    await click("a", bar);
+    await until("a의 목록", async () => (await rowNames()).join() === "two");
+    // 폴더 탭 위로 끌어다 놓아도 옮겨진다.
+    const [from, to] = [
+      await js("return document.querySelector(arguments[0] + ' tbody button')", files),
+      await js("return document.querySelector(arguments[0] + ' .folder-tab .tab-name')", bar)];
+    const mouse = (actions) => s("POST", "/actions", { actions: [{ type: "pointer", id: "mouse", actions }] });
+    await mouse([{ type: "pointerMove", origin: from, x: 0, y: 0 }, { type: "pointerDown", button: 0 },
+      { type: "pointerMove", origin: from, x: 20, y: 3, duration: 50 }, { type: "pointerMove", origin: to, x: 0, y: 0, duration: 50 }]);
+    await mouse([{ type: "pointerUp", button: 0 }]);
+    await until("탭으로 이동", () => existsSync(`${home}/tabs/b/two`));
+    await press(CTRL, "t");
+    await until("탭 셋", async () => (await folderTabs()).length === 3);
+    await press(CTRL, "w");
+    await press(CTRL, "w");
+    await until("탭 하나", async () => (await folderTabs()).length === 1);
+    await press(CTRL, "w");
+    assert.equal((await folderTabs()).length, 1, "마지막 탭은 닫히지 않는다");
+  });
+
+  await test("화면 4: 사진과 글자는 미리 보고, 큰 사진은 묻고 받는다", async () => {
+    asUser("rm -rf ~/pre; mkdir -p ~/pre && cd ~/pre && printf '첫 줄\\n<b>굵게</b>\\n' > a.txt && yes 가나다 | head -c 2000000 > big.log && head -c 5000 /dev/urandom > z.bin && mkfifo pipe");
+    const png = readFileSync("src-tauri/icons/128x128.png");
+    writeFileSync(`${home}/pre/p.jpg`, png); // 확장자가 아니라 내용으로 안다
+    writeFileSync(`${home}/pre/huge.png`, Buffer.concat([png, Buffer.alloc(6 << 20)]));
+    writeFileSync(`${home}/pre/x.svg`, "<svg xmlns='http://www.w3.org/2000/svg' onload='window.__svg=1'/>");
+    await browse(`${home}/pre`);
+    await turn("넓게", true);
+    await turn("미리보기", true);
+    const shows = async (name, part) => { await clickRow(name); await waitText(preview, part); };
+    await shows("a.txt", "<b>굵게</b>");
+    await shows("big.log", "앞부분만");
+    assert.ok((await text(`${preview} pre`)).length < 300000);
+    await shows("z.bin", "미리 볼 수 없는 형식");
+    await shows("x.svg", "<svg");
+    assert.ok(!(await js("return window.__svg")));
+    const loaded = () => js("const i = document.querySelector(arguments[0] + ' img'); return !!i && i.complete && i.naturalWidth === 128", preview);
+    await clickRow("p.jpg");
+    await until("사진", loaded);
+    await shot("12-preview");
+    await shows("huge.png", "자동으로 받지 않았습니다");
+    await click("받아서 보기", preview);
+    await until("큰 사진", loaded);
+    // 파이프를 골라도 서버의 파일 기능이 멈추지 않는다.
+    await shows("pipe", "특수 파일");
+    await shows("a.txt", "첫 줄");
+  });
+
+  await test("화면 5: 아이콘으로 보고 방향키로 움직인다", async () => {
+    asUser("rm -rf ~/ico; mkdir -p ~/ico/폴더 && cd ~/ico && touch $(seq -f 'f%02g' 1 20) '아주 긴 이름을 가진 보고서 최종 진짜최종.txt'");
+    await browse(`${home}/ico`);
+    await turn("넓게", true);
+    await turn("아이콘", true);
+    await press("\uE011");
+    assert.deepEqual(await selectedNames(), ["폴더"]);
+    await press(RIGHT);
+    const [second] = await selectedNames();
+    const names = await rowNames();
+    assert.equal(names.indexOf(second), 1);
+    await press(DOWN);
+    const [below] = await selectedNames();
+    const top = (name) => js("return [...document.querySelectorAll(arguments[0] + ' tbody tr')].find(r => r.dataset.name === arguments[1]).offsetTop", files, name);
+    assert.ok(names.indexOf(below) > 2 && (await top(below)) > (await top(second)), "아래 줄로 간다");
+    await shot("12-icons");
+    await clickRow("폴더", 2);
+    await pathIs(`${home}/ico/폴더`);
+    await turn("아이콘", false);
+  });
+
+  await test("화면 6: zip과 tar.gz로 압축하고, 기존 파일을 덮어쓰지 않고 푼다", async () => {
+    asUser("rm -rf ~/arc; mkdir -p ~/arc/자료/속 && cd ~/arc && echo 1 > '자료/속/가 나.txt' && echo 2 > ./-n && echo 3 > 'a[1]*' && chmod 750 -- ./-n && ln -s 속 자료/링크");
+    await browse(`${home}/arc`);
+    const pack = async (name, format) => {
+      await press(CTRL, "a");
+      await rightClick("자료");
+      await inMenu("압축하기");
+      await type("dialog [name=fileName]", name);
+      await s("POST", `/element/${await find(`dialog [value=${format}]`)}/click`, {});
+      if (name === "묶음") await shot("12-pack");
+      await click("압축", "dialog");
+    };
+    const originals = ["자료", "-n", "a[1]*"];
+    for (const [format, extension] of [["zip", "zip"], ["tarGz", "tar.gz"]]) {
+      await pack("묶음", format);
+      await waitText(message, `'묶음.${extension}'을(를) 만들었습니다`);
+      await pack("묶음", format);
+      await waitText("dialog .error", "이미 있습니다");
+      await click("취소", "dialog");
+      for (const folder of ["묶음", "묶음 (2)"]) {
+        await clickRow(`묶음.${extension}`);
+        await rightClick(`묶음.${extension}`);
+        await inMenu("압축 풀기");
+        await waitText(message, `'${folder}' 폴더에 풀었습니다`);
+        assert.equal(readFileSync(`${home}/arc/${folder}/자료/속/가 나.txt`, "utf8"), "1\n");
+        assert.equal(readFileSync(`${home}/arc/${folder}/a[1]*`, "utf8"), "3\n");
+        assert.equal(statSync(`${home}/arc/${folder}/-n`).mode & 0o777, 0o750);
+        assert.ok(lstatSync(`${home}/arc/${folder}/자료/링크`).isSymbolicLink());
+      }
+      asUser(`cd ~/arc && rm -r 묶음 '묶음 (2)' '묶음.${extension}'`);
+      await press(F5);
+      await until("정리", async () => (await rowNames()).length === originals.length);
+    }
+  });
+
+  await test("화면 6: 한글 Windows의 zip, 깨진 파일, 암호, 바깥 경로를 다룬다", async () => {
+    const make = join(tmp, "make.py");
+    writeFileSync(make, `
+import zipfile, sys
+class Z(zipfile.ZipInfo):
+    def _encodeFilenameFlags(self): return self.raw, self.flag_bits & ~0x800
+z = zipfile.ZipFile('win.zip', 'w'); i = Z('x'); i.raw = '한글 문서.txt'.encode('cp949'); i.create_system = 0; z.writestr(i, 'hi'); z.close()
+z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.writestr('ok.txt', 'y'); z.close()
+`);
+    asUser(`rm -rf ~/arc2; mkdir ~/arc2 && cd ~/arc2 && python3 ${make} && echo broken > bad.zip && echo broken > bad.tar.gz && echo s > s && zip -q -P pw lock.zip s && rm s`);
+    await browse(`${home}/arc2`);
+    const unpack = async (name) => { await rightClick(name); await inMenu("압축 풀기"); };
+    await unpack("win.zip");
+    await waitText(message, "'win' 폴더에 풀었습니다");
+    assert.deepEqual(readdirSync(`${home}/arc2/win`), ["한글 문서.txt"]);
+    await unpack("evil.zip");
+    await waitText(message, "'evil' 폴더에 풀었습니다");
+    assert.deepEqual(readdirSync(`${home}/arc2/evil`).sort(), ["ok.txt", "탈출.txt"].sort());
+    for (const [name, part] of [["bad.zip", "처리하지 못했습니다"], ["bad.tar.gz", "처리하지 못했습니다"], ["lock.zip", "암호가 걸린"]]) {
+      await unpack(name);
+      await waitText("dialog", part);
+      await click("닫기", "dialog");
+    }
+    assert.deepEqual(readdirSync(`${home}/arc2`).sort(), ["bad.tar.gz", "bad.zip", "evil", "evil.zip", "lock.zip", "win", "win.zip"], "찌꺼기가 없다");
+    // 취소하면 만들던 것이 남지 않는다. 파이프를 풀게 하면 tar가 내용을 계속 기다린다.
+    asUser("mkfifo ~/arc2/slow.tar");
+    await press(F5);
+    await unpack("slow.tar");
+    await waitText(jobs, "압축 풀기 중");
+    assert.ok(readdirSync(`${home}/arc2`).some((n) => n.startsWith(".vt-")));
+    await click("취소", jobs);
+    await waitText(message, "취소했습니다");
+    assert.equal(readdirSync(`${home}/arc2`).length, 8);
+    await click("지우기", jobs);
     await goTo(home);
   });
 
