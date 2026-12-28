@@ -5,6 +5,7 @@ import type { Tab } from "./document-tab";
 import { button, confirmDanger, el, notify, showDialog } from "./dom";
 import { Explorer } from "./explorer";
 import { installKey } from "./keys";
+import { MonitorPane } from "./monitor-pane";
 import { ScreenPane } from "./screen-pane";
 
 type State = "connecting" | "connected" | "closed";
@@ -23,6 +24,7 @@ export class TerminalTab implements Tab {
   private readonly tabButton: HTMLButtonElement;
   private readonly files: Explorer;
   private readonly screens: ScreenPane;
+  private readonly monitor = new MonitorPane();
   private readonly toggles: { button: HTMLButtonElement; pane: HTMLElement }[];
   private readonly tools: HTMLElement;
   private readonly workspace: HTMLElement;
@@ -43,6 +45,7 @@ export class TerminalTab implements Tab {
   private state: State = "connecting";
   private sessionId: string | null = null;
   private disposed = false;
+  private active = false;
   private pendingInput = "";
   private sending = false;
 
@@ -83,7 +86,8 @@ export class TerminalTab implements Tab {
       button: button(label, () => this.showPane(pane.hidden === true ? pane : null), "toggle"),
       pane,
     });
-    this.toggles = [toggle("파일", this.files.element), toggle("screen 세션", this.screens.element)];
+    this.toggles = [toggle("파일", this.files.element), toggle("screen 세션", this.screens.element),
+      toggle("시스템", this.monitor.element)];
     this.tools = el(
       "div",
       { className: "tools", hidden: true },
@@ -93,7 +97,7 @@ export class TerminalTab implements Tab {
       }),
     );
     this.workspace = el("div", { className: "workspace" },
-      this.files.element, this.files.splitter, this.screens.element, terminal);
+      this.files.element, this.files.splitter, this.screens.element, this.monitor.element, terminal);
     this.panel = el("section", { className: "panel" }, this.banner, this.tools, this.workspace);
 
     this.showPane(screen ? null : this.files.element);
@@ -137,7 +141,13 @@ export class TerminalTab implements Tab {
     if (shown !== this.files.element && this.workspace.classList.contains("wide")) this.setWide(false);
     this.files.splitter.hidden = this.files.element.hidden;
     if (shown === this.screens.element) void this.screens.refresh();
+    this.watchMonitor();
     this.fit();
+  }
+
+  /** 보고 있을 때만 서버에 상태를 묻는다. */
+  private watchMonitor() {
+    this.monitor.watch(this.active && !this.monitor.element.hidden);
   }
 
   get hostId() {
@@ -163,6 +173,8 @@ export class TerminalTab implements Tab {
   }
 
   setActive(active: boolean) {
+    this.active = active;
+    this.watchMonitor();
     this.panel.hidden = !active;
     this.tab.classList.toggle("active", active);
     this.tabButton.setAttribute("aria-selected", String(active));
@@ -264,6 +276,7 @@ export class TerminalTab implements Tab {
         this.sessionId = null;
         this.files.detach();
         this.screens.detach();
+        this.monitor.detach();
         if (id) void api.disconnect(id);
         if (this.disposed) return;
         this.fail(
@@ -291,6 +304,7 @@ export class TerminalTab implements Tab {
     this.setState("connected");
     this.files.attach(sessionId);
     this.screens.attach(sessionId);
+    this.monitor.attach(sessionId);
     // 접속하는 동안 창 크기가 바뀌었을 수 있다.
     void api.resize(sessionId, this.term.cols, this.term.rows);
     if (!this.panel.hidden) this.term.focus();
@@ -386,6 +400,7 @@ export class TerminalTab implements Tab {
     }
     this.disposed = true;
     this.files.dispose();
+    this.monitor.dispose();
     if (this.sessionId) void api.disconnect(this.sessionId);
     this.sessionId = null;
     this.tab.remove();
