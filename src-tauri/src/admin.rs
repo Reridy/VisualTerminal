@@ -8,6 +8,7 @@ use crate::{
     document::{changed, too_big, version, MAX_TEXT},
     error::{AppError, Result},
     keys::shell_quote,
+    ops,
     session::{Lease, RawOutput},
 };
 
@@ -123,6 +124,24 @@ async fn run(server: &Lease, password: &str, script: &str, args: &[&str], input:
     server.run(&command(script, args), &stdin, MAX_TEXT as usize + 1).await
 }
 
+fn refused(detail: &str) -> bool {
+    ["ncorrect", "no password", "try again"].iter().any(|s| detail.contains(s))
+}
+
+/// 스크립트를 root로 실행한다. root로 접속했으면 sudo가 없는 서버도 있어 그대로 실행한다.
+pub async fn run_script(server: &Lease, script: &str, args: &[&str]) -> Result<RawOutput> {
+    if server.exec("id -u").await?.stdout.trim() == "0" {
+        return server.run(&ops::script(script, args), b"", MAX_TEXT as usize).await;
+    }
+    let password = server.admin().ok_or_else(locked)?;
+    let output = run(server, &password, script, args, b"").await?;
+    if output.status == Some(1) && refused(&output.stderr) {
+        server.set_admin(None);
+        return Err(locked());
+    }
+    Ok(output)
+}
+
 fn check(server: &Lease, output: RawOutput) -> Result<Vec<u8>> {
     let detail = output.stderr.trim();
     Err(match output.status {
@@ -144,7 +163,7 @@ fn check(server: &Lease, output: RawOutput) -> Result<Vec<u8>> {
             "failed",
             format!("파일 주인의 권한으로 저장하지 못해 원래 내용으로 되돌렸습니다. 파일의 권한과 남은 디스크 공간을 확인해 주세요. {detail}"),
         ),
-        _ if ["ncorrect", "no password", "try again"].iter().any(|s| detail.contains(s)) => {
+        _ if refused(detail) => {
             server.set_admin(None);
             locked()
         }

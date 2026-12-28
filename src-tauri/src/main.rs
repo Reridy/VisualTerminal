@@ -10,6 +10,7 @@ mod files;
 mod keys;
 mod monitor;
 mod ops;
+mod packages;
 mod preview;
 mod screen;
 mod secrets;
@@ -401,6 +402,47 @@ async fn kill_process(
     monitor::kill(&sessions.lease(&session_id)?, pid, start, signal).await
 }
 
+#[tauri::command]
+async fn list_packages(sessions: State<'_, Sessions>, session_id: String) -> Result<packages::Packages> {
+    packages::list(&sessions.lease(&session_id)?).await
+}
+
+/// 찾은 앱과, 너무 많아 일부만 돌려줬는지
+#[tauri::command]
+async fn search_packages(
+    sessions: State<'_, Sessions>,
+    session_id: String,
+    query: String,
+) -> Result<(Vec<packages::Found>, bool)> {
+    packages::search(&sessions.lease(&session_id)?, &query).await
+}
+
+#[tauri::command]
+async fn plan_packages(
+    sessions: State<'_, Sessions>,
+    session_id: String,
+    action: packages::Action,
+    names: Vec<String>,
+) -> Result<packages::Plan> {
+    packages::plan(&sessions.lease(&session_id)?, action, &names).await
+}
+
+#[tauri::command]
+async fn start_packages(
+    sessions: State<'_, Sessions>,
+    session_id: String,
+    action: packages::Action,
+    names: Vec<String>,
+    hash: String,
+) -> Result<()> {
+    packages::start(&sessions.lease(&session_id)?, action, &names, &hash).await
+}
+
+#[tauri::command]
+async fn package_job(sessions: State<'_, Sessions>, session_id: String) -> Result<Option<packages::Job>> {
+    packages::job(&sessions.lease(&session_id)?).await
+}
+
 /// 이미 열린 탭의 연결로 screen 세션을 연다.
 #[tauri::command]
 async fn attach_screen(
@@ -673,6 +715,11 @@ fn main() {
             attach_screen,
             read_status,
             kill_process,
+            list_packages,
+            search_packages,
+            plan_packages,
+            start_packages,
+            package_job,
             transfer_conflicts,
             transfer,
             cancel_transfer,

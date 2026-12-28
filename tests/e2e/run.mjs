@@ -196,7 +196,7 @@ const waitTransfer = async (part, timeout = 30000) => {
 
 // ---------- 시험 ----------
 const results = [];
-// E2E_ONLY=편집 처럼 주면 이름이 맞는 시험만 한다. 앞선 시험에 기대지 않는 묶음(탐색, 화면, 편집, 시스템)에만 쓸 수 있다.
+// E2E_ONLY=편집 처럼 주면 이름이 맞는 시험만 한다. 앞선 시험에 기대지 않는 묶음(탐색, 화면, 편집, 시스템, 앱)에만 쓸 수 있다.
 const only = process.env.E2E_ONLY;
 async function test(name, fn) {
   if (only && !name.match(only)) return;
@@ -218,6 +218,15 @@ async function test(name, fn) {
 function cleanAdminFiles() {
   for (const path of ["/etc/vt-e2e", "/etc/sudoers.d/vt-e2e", "/var/backups/visualterminal/etc/vt-e2e",
     "/srv/vt-e2e", "/var/backups/visualterminal/srv/vt-e2e"]) {
+    rmSync(path, { recursive: true, force: true });
+  }
+}
+
+const APT = "/srv/vt-e2e-apt";
+function cleanApps() {
+  const names = run("sh", ["-c", "dpkg-query -W -f '${Package}\\n' 'vt-e2e-*' 2>/dev/null || :"]).split("\n").filter(Boolean);
+  if (names.length) run("dpkg", ["--purge", "--force-all", ...names], { stdio: "ignore" });
+  for (const path of [APT, "/etc/apt/apt.conf.d/99vt-e2e", "/etc/vt-e2e-app.conf", "/var/lib/visualterminal"]) {
     rmSync(path, { recursive: true, force: true });
   }
 }
@@ -1787,6 +1796,288 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
     await closeTab(true);
   });
 
+  // ---------- 조각 8 ----------
+  const apps = ".panel:not([hidden]) .packages-pane";
+  const jobDir = "/var/lib/visualterminal";
+  const version = (name) => { try { return run("dpkg-query", ["-W", "-f", "${db:Status-Status} ${Version}", name], { stdio: "pipe" }); } catch { return ""; } };
+  const appRows = () => js(`return [...document.querySelectorAll(arguments[0] + " tbody tr")].map(r => [...r.cells].map(c => c.textContent))`, apps);
+  /** 시험용 저장소에 패키지를 올린다. 실제 Ubuntu 저장소는 쓰지 않는다. */
+  const publish = (suite, packages) => {
+    const dir = `${APT}/${suite}`;
+    rmSync(dir, { recursive: true, force: true });
+    mkdirSync(dir, { recursive: true });
+    for (const { name, version = "1.0", control = "", postinst, conf } of packages) {
+      const root = join(tmp, "deb");
+      rmSync(root, { recursive: true, force: true });
+      mkdirSync(`${root}/DEBIAN`, { recursive: true });
+      writeFileSync(`${root}/DEBIAN/control`, `Package: ${name}\nVersion: ${version}\nArchitecture: all\nMaintainer: t <t@example.com>\nInstalled-Size: 2048\n${control}Description: test program ${name}\n`);
+      if (postinst) writeFileSync(`${root}/DEBIAN/postinst`, `#!/bin/sh\n${postinst}\n`, { mode: 0o755 });
+      if (conf) {
+        mkdirSync(`${root}/etc`);
+        writeFileSync(`${root}/etc/${name}.conf`, conf);
+        writeFileSync(`${root}/DEBIAN/conffiles`, `/etc/${name}.conf\n`);
+      }
+      run("dpkg-deb", ["--root-owner-group", "-b", root, `${dir}/${name}_${version}.deb`], { stdio: "pipe" });
+    }
+    const index = packages.map(({ name, version = "1.0" }) => {
+      const file = `${name}_${version}.deb`;
+      return `${run("dpkg-deb", ["-f", `${dir}/${file}`]).trim()}\nFilename: ./${file}\nSize: ${statSync(`${dir}/${file}`).size}\nSHA256: ${sha(`${dir}/${file}`)}\n\n`;
+    }).join("");
+    writeFileSync(`${dir}/Packages`, index);
+    writeFileSync(`${dir}/Release`, `Origin: Test\nSuite: ${suite}\nCodename: ${suite}\nDate: ${new Date().toUTCString()}\nSHA256:\n ${sha(`${dir}/Packages`)} ${Buffer.byteLength(index)} Packages\n`);
+  };
+  const sources = (extra = "") =>
+    writeFileSync(`${APT}/sources/vt.list`, `deb [trusted=yes] file:${APT}/noble ./\ndeb [trusted=yes] file:${APT}/noble-security ./\n${extra}`);
+  const openApps = async (view) => {
+    if (await js("return document.querySelector(arguments[0])?.hidden ?? true", apps)) {
+      await browse(home);
+      await click("앱");
+    }
+    await until("앱 목록", () => js("return document.querySelector(arguments[0] + ' .packages-body').getClientRects().length > 0", apps), 30000);
+    await js("[...document.querySelectorAll(arguments[0] + ' .views button')][arguments[1]].click()", apps, ["installed", "updates", "find"].indexOf(view));
+  };
+  const pickApp = async (name) => {
+    const el = await until(`'${name}' 앱`, () => js("return document.querySelector(arguments[0] + ` tr[data-name='${arguments[1]}'] button`)", apps, name), 30000);
+    await js("arguments[0].scrollIntoView({ block: 'center' }); arguments[0].click()", el);
+  };
+  const findApp = async (query) => {
+    await openApps("find");
+    await type(`${apps} input[type=search]`, query);
+    await click("찾기", apps);
+  };
+  /** 처음 한 번만 비밀번호를 묻는다. */
+  const agree = async (label) => {
+    await until("확인 창", () => js("return !!document.querySelector('dialog button[type=submit]')"), 30000);
+    if (await js("return !!document.querySelector('dialog [name=sudo]')")) await type("dialog [name=sudo]", PASSWORD);
+    await click(label, "dialog");
+    await until("창 닫힘", () => js("return !document.querySelector('dialog')"), 30000);
+  };
+  const finished = async (part) => {
+    await waitText(`${apps} .job > strong`, part, 90000);
+    await click("닫기", apps);
+    await until("목록 새로 읽음", () => js("return document.querySelector(arguments[0] + ' .job').hidden", apps));
+  };
+  const dialogText = async (part) => { await waitText("dialog", part, 30000); return text("dialog"); };
+  if (!only || "앱 1".match(only)) {
+    cleanApps();
+    // 앞의 시험이 비밀번호 없는 sudo로 바꾸고, 비밀번호를 확인한 접속을 남겨 두었을 수 있다.
+    await closeApp();
+    await openApp();
+    writeFileSync("/etc/sudoers.d/vt-e2e", `${USER} ALL=(ALL) ALL\n`, { mode: 0o440 });
+    mkdirSync(`${APT}/sources`, { recursive: true });
+    writeFileSync("/etc/apt/apt.conf.d/99vt-e2e", `Dir::Etc::SourceList "/dev/null";\nDir::Etc::SourceParts "${APT}/sources";\nDir::State::Lists "${APT}/lists";\nDir::Cache::pkgcache "";\nDir::Cache::srcpkgcache "";\n`);
+    mkdirSync(`${APT}/lists/partial`, { recursive: true });
+    publish("noble", [
+      { name: "vt-e2e-app", control: "Depends: vt-e2e-part\n", conf: "port=1\n" },
+      { name: "vt-e2e-part" }, { name: "vt-e2e-sec" }, { name: "vt-e2e-c++" },
+      { name: "vt-e2e-slow", postinst: "echo slow-start; sleep 12; echo slow-end" },
+      { name: "vt-e2e-bad", postinst: "echo 일부러 실패; exit 3" },
+      { name: "vt-e2e-junk" }, { name: "vt-e2e-block" },
+      { name: "vt-e2e-clash", control: "Conflicts: vt-e2e-app\n" },
+    ]);
+    publish("noble-security", []);
+    sources();
+  }
+
+  await test("앱 1: 업데이트를 확인하고, 설치된 앱을 보고 찾는다", async () => {
+    await openApps("find");
+    await waitText(apps, "먼저 '서버 업데이트 확인'을 누르세요");
+    await click("서버 업데이트 확인", apps);
+    await waitText("dialog .command", "sudo apt-get update");
+    await type("dialog [name=sudo]", "틀림");
+    await click("확인하기", "dialog");
+    await waitText("dialog .error", "sudo 비밀번호가 맞지 않습니다");
+    await agree("확인하기");
+    await finished("업데이트 확인 완료");
+    await until("확인한 때", async () => (await text(`${apps} .checked`)).includes("마지막 확인"));
+    await openApps("installed");
+    const count = async () => parseInt((await text(`${apps} .packages-body > .status`)).match(/(\d+)개/)[1]);
+    const few = await count();
+    await s("POST", `/element/${await find(`${apps} .packages-body > .choice input`)}/click`, {});
+    assert.ok((await count()) > few);
+    assert.equal(await count(), run("dpkg-query", ["-W", "-f", "${db:Status-Status}\n"]).split("\n").filter((l) => l === "installed").length);
+    await type(`${apps} input[type=search]`, "openssh-server");
+    const row = (await appRows()).find((r) => r[0] === "openssh-server");
+    assert.equal(row[1], run("dpkg-query", ["-W", "-f", "${Version}", "openssh-server"]));
+    await pickApp("openssh-server");
+    await waitText(`${apps} .package-detail`, "secure shell (SSH) server");
+    await shot("13-installed");
+  });
+
+  await test("앱 2: 찾아서 함께 설치될 것을 확인하고 설치한다", async () => {
+    await findApp("vt-e2e-c++");
+    await until("기호가 든 이름", async () => (await appRows()).length === 1);
+    await findApp("test program vt-e2e");
+    await until("설명으로 찾기", async () => (await appRows()).length === 9);
+    await pickApp("vt-e2e-app");
+    await click("설치", apps);
+    const shown = await dialogText("vt-e2e-part 1.0");
+    for (const part of ["함께 설치되는 부품 1개", "더 사용", "취소할 수 없습니다", "install -- vt-e2e-app"]) assert.ok(shown.includes(part), part);
+    await shot("13-install");
+    await click("취소", "dialog");
+    assert.equal(version("vt-e2e-app"), "");
+    await click("설치", apps);
+    await agree("설치");
+    await finished("vt-e2e-app 설치 완료");
+    assert.deepEqual([version("vt-e2e-app"), version("vt-e2e-part")], ["installed 1.0", "installed 1.0"]);
+    await openApps("installed");
+    await type(`${apps} input[type=search]`, "vt-e2e");
+    await until("목록에 나타남", async () => (await appRows()).some((r) => r[0] === "vt-e2e-app" && r[1] === "1.0" && r[2] === "2.0 MB"), 20000);
+    // 이미 있는 앱을 지워야 하는 설치는 하지 않는다.
+    await findApp("vt-e2e-clash");
+    await pickApp("vt-e2e-clash");
+    await click("설치", apps);
+    await dialogText("지워야만 할 수 있어 멈췄습니다");
+    await click("닫기", "dialog");
+  });
+
+  await test("앱 3: 제거할 때 함께 지워질 것을 보여주고, SSH와 sudo는 막는다", async () => {
+    await openApps("installed");
+    if (!(await js("return document.querySelector(arguments[0] + ' .packages-body > .choice input').checked", apps))) {
+      await s("POST", `/element/${await find(`${apps} .packages-body > .choice input`)}/click`, {});
+    }
+    for (const [name, why] of [["openssh-server", "SSH 접속"], ["sudo", "관리자 권한"]]) {
+      await type(`${apps} input[type=search]`, name);
+      await pickApp(name);
+      await click("제거", apps);
+      const shown = await dialogText("제거할 수 없습니다");
+      assert.ok(shown.includes(why), shown);
+      assert.equal(await js("return document.querySelector('dialog button[type=submit]')"), null);
+      if (name === "openssh-server") await shot("13-guard");
+      await click("닫기", "dialog");
+    }
+    writeFileSync("/etc/vt-e2e-app.conf", "port=9\n");
+    await type(`${apps} input[type=search]`, "vt-e2e-part");
+    await pickApp("vt-e2e-part");
+    await click("제거", apps);
+    const shown = await dialogText("함께 지워지는 앱과 부품 1개");
+    assert.ok(shown.includes("vt-e2e-app"));
+    await shot("13-remove");
+    await agree("제거");
+    await finished("vt-e2e-part 제거 완료");
+    assert.ok(!version("vt-e2e-app").startsWith("installed") && !version("vt-e2e-part").startsWith("installed"));
+    assert.equal(readFileSync("/etc/vt-e2e-app.conf", "utf8"), "port=9\n", "설정 파일은 남아야 한다");
+  });
+
+  await test("앱 4·7: 보안을 구분해 고른 것만, 그다음 모두 업데이트하고 고친 설정을 지킨다", async () => {
+    run("apt-get", ["install", "-y", "-o", "Dpkg::Options::=--force-confold", "vt-e2e-app", "vt-e2e-sec", "vt-e2e-junk", "vt-e2e-block"], { stdio: "pipe" });
+    run("apt-mark", ["auto", "vt-e2e-sec"], { stdio: "pipe" });
+    publish("noble", [
+      { name: "vt-e2e-app", version: "2.0", control: "Depends: vt-e2e-part, vt-e2e-new\n", conf: "port=2\n" },
+      { name: "vt-e2e-part", version: "1.1" }, { name: "vt-e2e-new" },
+      { name: "vt-e2e-block", version: "2.0", control: "Conflicts: vt-e2e-junk\n" },
+      { name: "vt-e2e-slow", postinst: "echo slow-start; sleep 12; echo slow-end" },
+      { name: "vt-e2e-bad", postinst: "echo 일부러 실패; exit 3" },
+    ]);
+    publish("noble-security", [{ name: "vt-e2e-sec", version: "1.1" }]);
+    writeFileSync("/run/reboot-required", "");
+    await openApps("updates");
+    await click("서버 업데이트 확인", apps);
+    await until("비밀번호 창", async () => (await js("return !!document.querySelector('dialog')")) || (await text(`${apps} .job`)));
+    if (await js("return !!document.querySelector('dialog')")) await agree("확인하기");
+    await finished("업데이트 확인 완료");
+    await until("업데이트 4개", async () => (await appRows()).length === 4, 20000);
+    const rows = await appRows();
+    assert.deepEqual(rows[0], ["vt-e2e-sec보안", "1.0", "1.1"]);
+    assert.deepEqual(rows.find((r) => r[0] === "vt-e2e-block"), ["vt-e2e-block", "1.0", "설치 안 함"]);
+    await waitText(apps, "서버를 재부팅해야 합니다");
+    await shot("13-updates");
+    await s("POST", `/element/${await find(`${apps} tr[data-name=vt-e2e-sec] input`)}/click`, {});
+    await click("고른 1개만 업데이트", apps);
+    await dialogText("vt-e2e-sec 1.0 → 1.1");
+    await agree("업데이트");
+    await finished("vt-e2e-sec 업데이트 완료");
+    assert.deepEqual([version("vt-e2e-sec"), version("vt-e2e-app")], ["installed 1.1", "installed 1.0"]);
+    assert.equal(run("apt-mark", ["showauto", "vt-e2e-sec"]).trim(), "vt-e2e-sec", "부품이 '직접 설치함'으로 바뀌면 안 된다");
+    await until("3개 남음", async () => (await appRows()).length === 3, 20000);
+    // 확인하는 사이에 바뀔 내용이 달라지면 멈춘다.
+    await click("모두 업데이트", apps);
+    await dialogText("vt-e2e-app 1.0 → 2.0");
+    await shot("13-upgrade");
+    run("apt-get", ["install", "-y", "--only-upgrade", "vt-e2e-part"], { stdio: "pipe" });
+    await click("업데이트", "dialog");
+    await waitText("dialog .error", "달라져 시작하지 않았습니다", 30000);
+    assert.equal(version("vt-e2e-app"), "installed 1.0");
+    await click("취소", "dialog");
+    await click("모두 업데이트", apps);
+    await agree("업데이트");
+    await finished("전체 업데이트 완료");
+    assert.deepEqual([version("vt-e2e-app"), version("vt-e2e-new"), version("vt-e2e-block"), version("vt-e2e-junk")],
+      ["installed 2.0", "installed 1.0", "installed 1.0", "installed 1.0"]);
+    assert.equal(readFileSync("/etc/vt-e2e-app.conf", "utf8"), "port=9\n", "고친 설정을 덮어쓰면 안 된다");
+    rmSync("/run/reboot-required");
+  });
+
+  await test("앱 6: 설치하는 중에 접속이 끊겨도 끝까지 설치되고, 다시 접속하면 결과가 보인다", async () => {
+    await findApp("vt-e2e-slow");
+    await pickApp("vt-e2e-slow");
+    await click("설치", apps);
+    await agree("설치");
+    await waitText(`${apps} .job`, "vt-e2e-slow 설치 진행 중");
+    await until("설치 시작", () => readFileSync(`${jobDir}/log`, "utf8").includes("slow-start"), 60000);
+    await waitText(`${apps} .job`, "서버에 적용하는 중");
+    await shot("13-running");
+    // 두 번째 작업은 시작되지 않는다.
+    assert.equal(await js("return [...document.querySelectorAll(arguments[0] + ' .package-detail button')][0]?.disabled", apps), true);
+    if (existsSync("/run/systemd/system")) assert.match(run("systemctl", ["list-units", "--type=scope", "--no-legend"]), /visualterminal-/);
+    run("pkill", ["-KILL", "-u", USER]);
+    await waitText(".panel:not([hidden]) .banner", "연결이 끊어졌습니다");
+    await waitText(`${apps} > .status`, "작업은 서버에서 계속됩니다");
+    assert.ok(!existsSync(`${jobDir}/status`), "아직 끝나지 않았어야 한다");
+    await click("다시 접속");
+    await waitText(`${apps} .job`, "vt-e2e-slow 설치 진행 중", 15000);
+    // 이번에는 앱을 끈다.
+    await closeApp();
+    await until("서버에서 끝남", () => existsSync(`${jobDir}/status`), 40000);
+    assert.equal(version("vt-e2e-slow"), "installed 1.0");
+    assert.ok(readFileSync(`${jobDir}/log`, "utf8").includes("slow-end"));
+    await openApp();
+    await browse(home);
+    await until("단추의 표시", () => js("return !!document.querySelector('.panel:not([hidden]) .toggle.marked')"));
+    await openApps("installed");
+    await shot("13-result");
+    await finished("vt-e2e-slow 설치 완료");
+    assert.equal(statSync(jobDir).uid, 0);
+    assert.equal(statSync(`${jobDir}/log`).mode & 0o777, 0o640);
+  });
+
+  await test("앱 9: 실패하면 이유를 알리고, 설치하다 만 패키지와 멈춘 작업을 알려준다", async () => {
+    const holder = start("python3", ["-c", "import fcntl,time; f=open('/var/lib/dpkg/lock-frontend','w'); fcntl.lockf(f, fcntl.LOCK_EX); time.sleep(300)"]);
+    await findApp("vt-e2e-bad");
+    await pickApp("vt-e2e-bad");
+    // 60초를 다 기다리지 않게, 기다리는 것만 확인하고 풀어 준다.
+    await click("설치", apps);
+    await agree("설치");
+    await until("다른 설치를 기다림", () => readFileSync(`${jobDir}/log`, "utf8").includes("Waiting for cache lock"), 30000);
+    assert.ok(alive(holder.pid), "다른 설치를 끄면 안 된다");
+    holder.kill("SIGKILL");
+    await waitText(`${apps} .job`, "설치 프로그램이 실패했습니다", 60000);
+    await waitText(`${apps} .job code`, "일부러 실패");
+    await waitText(`${apps} .notices`, "설치하다 만 패키지가 있습니다: vt-e2e-bad", 20000);
+    await shot("13-failed");
+    await click("닫기", apps);
+    run("dpkg", ["--purge", "vt-e2e-bad"], { stdio: "pipe" });
+
+    sources("deb [trusted=yes] http://127.0.0.1:9/none ./\n");
+    await openApps("updates");
+    await click("서버 업데이트 확인", apps);
+    await until("확인 시작", async () => (await js("return !!document.querySelector('dialog')")) || (await text(`${apps} .job`)));
+    if (await js("return !!document.querySelector('dialog')")) await agree("확인하기");
+    await waitText(`${apps} .job`, "일부 저장소를 확인하지 못했습니다", 60000);
+    await click("닫기", apps);
+    sources();
+
+    // 서버가 꺼진 것처럼, 끝났다는 기록 없이 사라진 작업
+    rmSync(`${jobDir}/status`);
+    writeFileSync(`${jobDir}/job`, "gone\ninstall\n1\nvt-e2e-app\n");
+    await closeApp();
+    await openApp();
+    await openApps("installed");
+    await waitText(`${apps} .job`, "작업이 도중에 멈췄습니다");
+    await click("닫기", apps);
+    await closeTab(true);
+  });
+
   await test("기준 4: 지문이 바뀐 서버는 막고, 이전 지문을 지워야만 다시 접속된다", async () => {
     await startSshd(hostKeys[1]);
     await hostButton("Ed25519 키", "접속");
@@ -1814,6 +2105,7 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
   try { run("userdel", ["-rf", USER], { stdio: "ignore" }); } catch {}
   rmSync(`/run/screen/S-${USER}`, { recursive: true, force: true });
   cleanAdminFiles();
+  cleanApps();
   rmSync(tmp, { recursive: true, force: true });
 }
 const failed = results.filter((ok) => !ok).length;
