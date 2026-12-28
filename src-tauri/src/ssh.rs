@@ -58,7 +58,7 @@ pub type Handle = client::Handle<Client>;
 
 /// 인증에 쓸 자료. 네트워크에 접속하기 전에 준비해서, 빠진 것이 있으면 먼저 알린다.
 pub enum Credential {
-    Password(String),
+    Password(Zeroizing<String>),
     Key(Arc<PrivateKey>),
 }
 
@@ -66,7 +66,7 @@ impl Credential {
     pub fn prepare(host: &Host, secret: Option<&str>, stored: &Keys) -> Result<Self> {
         match host.auth {
             AuthKind::Password => secret
-                .map(|s| Self::Password(s.to_owned()))
+                .map(|s| Self::Password(Zeroizing::new(s.to_owned())))
                 .ok_or_else(|| AppError::new("password_required", "비밀번호를 입력해 주세요.")),
             AuthKind::Key => Self::key(&read_key_file(&host.key_path)?, secret),
             AuthKind::Stored => Self::key(&stored.open(&host.key_id)?, secret),
@@ -180,6 +180,7 @@ pub async fn connect(host: &Host, known: Option<&str>, credential: Credential) -
     config.keepalive_max = 3;
     let config = Arc::new(config);
     let rejected = Arc::new(Mutex::new(None));
+    let previous = trusted.as_ref().map(|k| k.fingerprint(HashAlg::Sha256).to_string());
     let handler = Client { trusted, rejected: rejected.clone() };
 
     let stream = tcp(&host.address, host.port).await?;
@@ -196,7 +197,7 @@ pub async fn connect(host: &Host, known: Option<&str>, credential: Credential) -
         Ok(handle) => handle,
         Err(e) => {
             return Err(match rejected.lock().unwrap().take() {
-                Some(key) => host_key_error(key, known.is_some())?,
+                Some(key) => host_key_error(key, previous)?,
                 None => AppError::new(
                     "handshake",
                     format!("SSH 연결을 시작하지 못했습니다. 이 포트가 SSH 서버인지 확인해 주세요. ({e})"),
@@ -209,13 +210,15 @@ pub async fn connect(host: &Host, known: Option<&str>, credential: Credential) -
     Ok(handle)
 }
 
-fn host_key_error(key: PublicKey, was_known: bool) -> Result<AppError> {
+fn host_key_error(key: PublicKey, previous: Option<String>) -> Result<AppError> {
+    let was_known = previous.is_some();
     let info = HostKeyInfo {
         algorithm: key.algorithm().to_string(),
         fingerprint: key.fingerprint(HashAlg::Sha256).to_string(),
         key: key
             .to_openssh()
             .map_err(|e| AppError::new("handshake", format!("서버 키를 읽지 못했습니다. ({e})")))?,
+        previous,
     };
     let (code, message) = if was_known {
         (

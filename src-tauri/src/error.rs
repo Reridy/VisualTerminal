@@ -17,6 +17,8 @@ pub struct HostKeyInfo {
     pub fingerprint: String,
     /// OpenSSH 형식의 공개 키
     pub key: String,
+    /// 저장돼 있던 지문. 지문이 바뀌었을 때만 있다.
+    pub previous: Option<String>,
 }
 
 pub type Result<T> = std::result::Result<T, AppError>;

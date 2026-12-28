@@ -1,5 +1,5 @@
 const SAFE = /^[\w@%+=:,./-]+$/;
-export const quote = (s: string) => (SAFE.test(s) ? s : `'${s.replaceAll("'", `'\\''`)}'`);
+export const quote = (s: string) => (SAFE.test(s) ? s : `'${s.replace(/['\\]/g, (c) => `'\\${c}'`)}'`);
 export const join = (dir: string, name: string) => (dir.endsWith("/") ? dir : `${dir}/`) + name;
 export const parent = (path: string) => path.replace(/\/[^/]*$/, "") || "/";
 export const baseName = (path: string) => path.slice(path.lastIndexOf("/") + 1);

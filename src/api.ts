@@ -14,7 +14,7 @@ export interface Host {
 export interface AppError {
   code: string;
   message: string;
-  hostKey?: { algorithm: string; fingerprint: string; key: string };
+  hostKey?: { algorithm: string; fingerprint: string; key: string; previous: string | null };
 }
 
 export interface KeyInfo {

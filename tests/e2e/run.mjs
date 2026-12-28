@@ -216,7 +216,8 @@ async function test(name, fn) {
 }
 
 function cleanAdminFiles() {
-  for (const path of ["/etc/vt-e2e", "/etc/sudoers.d/vt-e2e", "/var/backups/visualterminal/etc/vt-e2e"]) {
+  for (const path of ["/etc/vt-e2e", "/etc/sudoers.d/vt-e2e", "/var/backups/visualterminal/etc/vt-e2e",
+    "/srv/vt-e2e", "/var/backups/visualterminal/srv/vt-e2e"]) {
     rmSync(path, { recursive: true, force: true });
   }
 }
@@ -327,6 +328,27 @@ try {
     await waitScreen("Wrote 1 line");
     await ctrl("x");
     await until("파일 저장", () => run("cat", [`${home}/memo`]).includes("가나다 테스트"));
+  });
+
+  await test("보안: 붙여넣은 글의 제어 문자를 지우고, 여러 줄은 확인받는다", async () => {
+    const paste = (text) => js(`const data = new DataTransfer(); data.setData("text/plain", arguments[0]);
+      document.querySelector(".panel:not([hidden]) .xterm-helper-textarea").dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }))`, text);
+    await keys("clear\n");
+    await paste("echo one-\u001b[201~line");
+    await waitScreen("$ echo one-[201~line");
+    await ctrl("c");
+    await paste("touch ~/pasted-1\u001b[201~\r\ntouch ~/pasted-2\n");
+    await waitText("dialog", "2줄을 붙여넣을까요");
+    await shot("13-paste");
+    await click("취소", "dialog");
+    await sleep(500);
+    assert.ok(!readdirSync(home).some((n) => n.startsWith("pasted")));
+    await paste("touch ~/pasted-3\ntouch ~/pasted-4\n");
+    await click("붙여넣기", "dialog");
+    await waitScreen("touch ~/pasted-4");
+    await keys("\n");
+    await until("붙여넣은 명령 실행", () => existsSync(`${home}/pasted-3`) && existsSync(`${home}/pasted-4`));
+    await keys("rm ~/pasted-*; clear\n");
   });
 
   await test("기준 3: top 실행과 종료", async () => {
@@ -1448,6 +1470,44 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
     await closeTab(false);
   });
 
+  await test("편집 6: 다른 계정의 폴더에서는 root로 저장하지 않는다", async () => {
+    const site = "/srv/vt-e2e";
+    const www = Number(run("id", ["-u", "www-data"]));
+    mkdirSync(site);
+    writeFileSync(`${site}/site.conf`, "a=1\n", { mode: 0o600 });
+    writeFileSync(`${site}/root.conf`, "a=1\n");
+    chownSync(site, www, www);
+    chownSync(`${site}/site.conf`, www, www);
+    const inode = statSync(`${site}/site.conf`).ino;
+    await browse(site);
+    await clickRow("site.conf", 2);
+    await click("관리자 권한으로 열기");
+    await sleep(500);
+    if (await js("return !!document.querySelector('dialog [name=sudo]')")) await click("열기", "dialog");
+    await waitText(editor, "a=1");
+    await top();
+    await write("# ");
+    await save();
+    await click("저장", "dialog");
+    await waitText(status, "원본 백업");
+    assert.equal(readFileSync(`${site}/site.conf`, "utf8"), "# a=1\n");
+    const saved = statSync(`${site}/site.conf`);
+    assert.deepEqual([saved.uid, saved.mode & 0o777, saved.ino], [www, 0o600, inode]);
+    await closeTab(false);
+    await clickRow("root.conf", 2);
+    await waitText(editor, "a=1");
+    await top();
+    await write("# ");
+    await save();
+    await click("저장", "dialog");
+    await waitText(status, "안전하게 저장할 수 없어");
+    await shot("13-foreign-folder");
+    assert.equal(readFileSync(`${site}/root.conf`, "utf8"), "a=1\n");
+    assert.deepEqual(readdirSync(site).sort(), ["root.conf", "site.conf"]);
+    await click("root.conf 탭 닫기");
+    await click("저장하지 않고 닫기", "dialog");
+  });
+
   await test("편집 7: 문서는 PC 프로그램으로 열고, 저장하면 서버에 올라간다", async () => {
     asUser("cd ~/docs && echo v1 > 보고서.docx && ln -s /bin/true run.docx");
     await browse(`${home}/docs`);
@@ -1483,6 +1543,22 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
   await test("편집 8: 저장할 것이 없으면 창이 바로 닫힌다", async () => {
     await closeWindow().catch(() => {});
     await until("앱 종료", async () => { try { await find("body"); return false; } catch { return true; } });
+    await closeApp().catch(() => {});
+    await openApp();
+  });
+
+  await test("편집 9: 문서를 연 채 앱을 닫으면 PC의 사본이 지워진다", async () => {
+    asUser("mkdir -p ~/docs && echo v1 > ~/docs/닫기.docx");
+    await browse(`${home}/docs`);
+    const before = openedFiles().length;
+    await clickRow("닫기.docx", 2);
+    const local = await until("프로그램 실행", () => openedFiles()[before]);
+    await waitText(status, "아직 고친 내용이 없습니다");
+    assert.ok(existsSync(local));
+    await closeWindow().catch(() => {});
+    await waitText("dialog", "편집 중인 문서가 있습니다");
+    await click("앱 닫기", "dialog").catch(() => {});
+    await until("PC의 사본 삭제", () => !existsSync(local));
     await closeApp().catch(() => {});
     await openApp();
   });
@@ -1717,6 +1793,7 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
     await waitText(".panel:not([hidden]) .banner", "접속을 막았습니다");
     await click("지문 확인");
     await waitText("dialog dl", fingerprint(hostKeys[1]));
+    await waitText("dialog dl", fingerprint(hostKeys[0]));
     await shot("4-changed-host-key");
     await click("이전 지문 삭제", "dialog");
     await click("지문 저장하고 접속", "dialog");

@@ -13,7 +13,7 @@ use tauri::ipc::Channel;
 use crate::{
     document::{self, changed, version},
     error::{AppError, Result},
-    files::{explain, local_error, local_name},
+    files::{explain, local_error, local_name, mark_untrusted},
 };
 
 const MAX_SIZE: u64 = 200 << 20;
@@ -50,24 +50,19 @@ struct External {
     synced: tokio::sync::Mutex<Synced>,
 }
 
+impl External {
+    fn is_synced(&self) -> bool {
+        let Ok(synced) = self.synced.try_lock() else { return false };
+        std::fs::read(&self.local).is_ok_and(|bytes| version(&bytes) == synced.content)
+    }
+}
+
 #[derive(Default)]
 pub struct Externals(Mutex<HashMap<String, Arc<External>>>);
 
 async fn remote_stamp(sftp: &SftpSession, path: &SftpString) -> Result<(Option<u32>, u64)> {
     let meta = sftp.metadata(path).await.map_err(explain)?;
     Ok((meta.mtime, meta.len()))
-}
-
-/// 인터넷에서 받은 파일이라는 표시. Office가 매크로를 막고 '제한된 보기'로 연다.
-#[cfg(windows)]
-fn mark_untrusted(path: &Path) -> std::io::Result<()> {
-    let mut stream = path.as_os_str().to_owned();
-    stream.push(":Zone.Identifier");
-    std::fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n")
-}
-#[cfg(not(windows))]
-fn mark_untrusted(_: &Path) -> std::io::Result<()> {
-    Ok(())
 }
 
 fn launch(path: &Path) -> Result<()> {
@@ -152,6 +147,14 @@ impl Externals {
         Ok(true)
     }
 
+    /// 앱을 닫을 때, 서버에 있는 것과 내용이 같은 사본을 지운다. 올리지 못한 내용은 purge가 지울 때까지 남긴다.
+    pub fn close_synced(&self) {
+        let ids: Vec<_> = self.0.lock().unwrap().iter().filter(|(_, e)| e.is_synced()).map(|(id, _)| id.clone()).collect();
+        for id in ids {
+            self.close(&id);
+        }
+    }
+
     pub fn close(&self, id: &str) {
         if let Some(external) = self.0.lock().unwrap().remove(id) {
             // 프로그램이 아직 열고 있으면 지워지지 않는다. 남은 것은 나중에 purge가 지운다.
@@ -175,6 +178,23 @@ pub fn purge(base: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_the_app_keeps_only_unsent_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let externals = Externals::default();
+        for (id, sent) in [("sent", "v1"), ("unsent", "v0")] {
+            let local = dir.path().join(id).join("a.docx");
+            std::fs::create_dir(local.parent().unwrap()).unwrap();
+            std::fs::write(&local, "v1").unwrap();
+            let synced = tokio::sync::Mutex::new(Synced { remote: (None, 2), content: version(sent.as_bytes()) });
+            let external = Arc::new(External { local, remote: "/a.docx".into(), synced });
+            externals.0.lock().unwrap().insert(id.into(), external);
+        }
+        externals.close_synced();
+        assert!(!dir.path().join("sent").exists());
+        assert!(dir.path().join("unsent/a.docx").exists());
+    }
 
     #[test]
     fn only_documents_open_outside() {

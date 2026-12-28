@@ -32,7 +32,13 @@ sudo -E env "PATH=$PATH" xvfb-run -a npm run e2e
 1. `src-tauri/tauri.conf.json`의 버전을 올리고 `CHANGELOG.md`에 같은 버전 항목을 쓴다.
 2. `main`에 합치면 GitHub Actions가 시험, 빌드, 서명, 배포를 한다. 이미 배포한 버전이면 건너뛴다.
 
-처음 한 번은 서명 키를 등록해야 한다. 저장소 Settings → Secrets and variables → Actions에서 설정한다.
+처음 한 번은 배포 환경과 서명 키를 등록해야 한다.
+
+1. 저장소 Settings → Environments에서 `release`를 만든다(이미 있으면 연다).
+2. **Required reviewers**에 본인을 넣는다. 배포할 때마다 GitHub에서 승인해야 한다.
+3. **Deployment branches and tags**를 `main`만 허용하도록 바꾼다.
+4. 아래 Secret 두 개를 이 환경의 **Environment secrets**에 넣는다. 저장소 전체의 Secret에 두면 다른 브랜치에서도 읽을 수 있으므로 남겨 두지 않는다.
+   Variable은 Settings → Secrets and variables → Actions에 넣는다.
 
 | 종류 | 이름 | 값 |
 |---|---|---|

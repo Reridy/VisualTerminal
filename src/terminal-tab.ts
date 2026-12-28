@@ -115,6 +115,12 @@ export class TerminalTab implements Tab {
     new ResizeObserver(() => this.fit()).observe(terminal);
     queueMicrotask(() => {
       this.term.open(terminal);
+      // xterm보다 먼저 받는다.
+      terminal.addEventListener("paste", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        void this.paste(e.clipboardData?.getData("text/plain") ?? "");
+      }, true);
       this.fit();
       void this.connect();
     });
@@ -212,6 +218,26 @@ export class TerminalTab implements Tab {
     }
     // 브라우저의 기본 붙여넣기가 실행되면 xterm이 paste 이벤트로 받는다.
     return e.code !== "KeyV";
+  }
+
+  /** 복사한 글에 숨은 제어 문자를 지우고, 여러 줄이면 바로 실행될 수 있으므로 먼저 보여준다. */
+  private async paste(copied: string) {
+    const text = copied.replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
+    if (!text) return;
+    if (text.includes("\n")) {
+      const lines = text.replace(/\n$/, "").split("\n").length;
+      const ok = await showDialog<boolean>({
+        title: lines > 1 ? `${lines}줄을 붙여넣을까요?` : "Enter가 들어 있는 글을 붙여넣을까요?",
+        body: [
+          el("p", {}, "줄이 바뀔 때마다 명령이 바로 실행될 수 있습니다. 내용을 확인하세요."),
+          el("code", { className: "command notes" }, text),
+        ],
+        confirm: "붙여넣기",
+      });
+      if (!ok || this.disposed) return;
+    }
+    this.term.paste(text);
+    this.term.focus();
   }
 
   private setState(state: State, message = "", ...actions: HTMLButtonElement[]) {
@@ -322,15 +348,17 @@ export class TerminalTab implements Tab {
   }
 
   private fingerprint(error: AppError) {
+    const { algorithm, fingerprint, previous } = error.hostKey!;
     return el(
       "dl",
       {},
       el("dt", {}, "서버"),
       el("dd", {}, `${this.host.address}:${this.host.port}`),
       el("dt", {}, "키 종류"),
-      el("dd", {}, error.hostKey!.algorithm),
-      el("dt", {}, "지문"),
-      el("dd", {}, el("code", {}, error.hostKey!.fingerprint)),
+      el("dd", {}, algorithm),
+      ...(previous ? [el("dt", {}, "저장된 지문"), el("dd", {}, el("code", {}, previous))] : []),
+      el("dt", {}, previous ? "지금 서버의 지문" : "지문"),
+      el("dd", {}, el("code", {}, fingerprint)),
     );
   }
 
@@ -357,7 +385,7 @@ export class TerminalTab implements Tab {
       body: [
         this.fingerprint(error),
         el("p", {}, "서버를 다시 설치했거나 주소를 다른 서버가 쓰게 된 경우에 바뀝니다. 그런 일이 없었다면 누군가 서버인 척하고 있을 수 있으니 접속하지 마세요."),
-        el("p", {}, "이유를 알고 있을 때만 이전 지문을 삭제하세요. 삭제하면 새 지문을 다시 확인합니다."),
+        el("p", {}, "이유를 알고 있을 때만 이전 지문을 삭제하세요. 삭제하면 새 지문을 다시 확인합니다. 이 주소에 저장해 둔 비밀번호도 함께 지우므로 다시 입력해야 합니다."),
       ],
       confirm: "이전 지문 삭제",
       danger: true,

@@ -31,7 +31,7 @@ use std::{
 use serde::Serialize;
 use tauri::{
     ipc::{Channel, InvokeResponseBody},
-    AppHandle, Manager, State,
+    AppHandle, Manager, RunEvent, State,
 };
 use zeroize::Zeroizing;
 
@@ -41,7 +41,7 @@ use external::Externals;
 use files::{Control, Direction, Listing, Outcome, Progress};
 use keys::{KeyInfo, Keys};
 use session::{Closed, Sessions};
-use store::{Host, Store};
+use store::{AuthKind, Host, Store};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -90,6 +90,12 @@ fn trust_host_key(store: State<Store>, id: String, key: String) -> Result<()> {
 #[tauri::command]
 fn forget_host_key(store: State<Store>, id: String) -> Result<()> {
     let host = store.host(&id)?;
+    // 새 지문을 믿자마자 저장된 비밀번호가 저절로 전송되지 않게 한다. 지문은 주소에 딸려 있어 같은 주소를 모두 지운다.
+    for h in store.hosts()? {
+        if h.same_server(&host) && h.auth == AuthKind::Password {
+            secrets::delete(&h.id)?;
+        }
+    }
     store.forget_key(&host.address, host.port)
 }
 
@@ -121,8 +127,8 @@ async fn connect(
     let host = store.host(&id)?;
     let known = store.known_key(&host.address, host.port)?;
     // 저장소를 못 읽으면 저장된 비밀번호가 없는 것으로 보고 직접 입력받는다.
-    let secret = secret.or_else(|| secrets::get(&id).ok().flatten());
-    let credential = ssh::Credential::prepare(&host, secret.as_deref(), &keys)?;
+    let secret = secret.map(Zeroizing::new).or_else(|| secrets::get(&id).ok().flatten());
+    let credential = ssh::Credential::prepare(&host, secret.as_ref().map(|s| s.as_str()), &keys)?;
     let handle = ssh::connect(&host, known.as_deref(), credential).await?;
     let session_id = sessions.open(handle, command, size, on_data, on_closed).await?;
     let warning = match secret {
@@ -685,6 +691,11 @@ fn main() {
             update::check_update,
             update::install_update,
         ])
-        .run(tauri::generate_context!())
-        .expect("VisualTerminal을 시작하지 못했습니다");
+        .build(tauri::generate_context!())
+        .expect("VisualTerminal을 시작하지 못했습니다")
+        .run(|app, event| {
+            if let RunEvent::Exit = event {
+                app.state::<Externals>().close_synced();
+            }
+        });
 }
