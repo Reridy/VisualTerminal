@@ -196,7 +196,7 @@ const waitTransfer = async (part, timeout = 30000) => {
 
 // ---------- 시험 ----------
 const results = [];
-// E2E_ONLY=편집 처럼 주면 이름이 맞는 시험만 한다. 앞선 시험에 기대지 않는 묶음(탐색, 화면, 편집)에만 쓸 수 있다.
+// E2E_ONLY=편집 처럼 주면 이름이 맞는 시험만 한다. 앞선 시험에 기대지 않는 묶음(탐색, 화면, 편집, 시스템)에만 쓸 수 있다.
 const only = process.env.E2E_ONLY;
 async function test(name, fn) {
   if (only && !name.match(only)) return;
@@ -223,6 +223,7 @@ function cleanAdminFiles() {
 
 const fake = net.createServer((c) => c.on("error", () => {})); // 접속은 받지만 아무 말도 하지 않는 서버
 const web = net.createServer((c) => c.on("error", () => {}).end("HTTP/1.1 400 Bad Request\r\n\r\n"));
+const children = []; // 시험하려고 켜 둔 프로세스
 let release = null; // 업데이트 서버가 안내할 내용. null이면 새 버전 없음
 const updates = http.createServer((req, res) => {
   if (req.url === "/app") return res.end("fake installer");
@@ -1486,6 +1487,230 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
     await openApp();
   });
 
+  // ---------- 조각 7 ----------
+  const monitor = ".panel:not([hidden]) .monitor-pane";
+  const fakes = `${home}/fake`;
+  const calls = () => (existsSync(`${fakes}/calls`) ? readFileSync(`${fakes}/calls`, "utf8").trim().split("\n").map(Number) : []);
+  /** 서버의 명령이 내놓는 값을 바꾼다. null이면 원래대로 돌린다. */
+  const pretend = (name, output) => {
+    if (output === null) return rmSync(`${fakes}/${name}.out`, { force: true });
+    writeFileSync(`${fakes}/${name}.out`, output, { mode: 0o755 });
+  };
+  const openMonitor = async () => {
+    if (await js("return document.querySelector(arguments[0])?.hidden ?? true", monitor)) {
+      await browse(home);
+      await click("시스템");
+    }
+    await waitText(`${monitor} .usage-value`, "%", 15000);
+  };
+  const processRows = () => js(`return [...document.querySelectorAll(arguments[0] + " tbody tr")].map(r => [...r.cells].map(c => c.textContent))`, monitor);
+  const pickProcess = async (pid) => {
+    const el = await until(`프로세스 ${pid}`, () => js("return document.querySelector(arguments[0] + ` tr[data-pid='${arguments[1]}'] button`)", monitor, String(pid)));
+    await js("arguments[0].scrollIntoView({ block: 'center' })", el);
+    await js("arguments[0].click()", el);
+  };
+  const endButton = () => js("return [...document.querySelectorAll(arguments[0] + ' .process-tools button')][0].disabled", monitor);
+  const alive = (pid) => { try { return !/^State:\s+Z/m.test(readFileSync(`/proc/${pid}/status`, "utf8")); } catch { return false; } };
+  const start = (name, args, options = {}) => {
+    const child = spawn(name, args, { stdio: "ignore", ...options });
+    children.push(child);
+    return child;
+  };
+  if (!only || only.startsWith("시스템")) {
+    mkdirSync(fakes);
+    // df, ps, cat이 원래 명령을 부르되, .out이 있으면 그것을 실행한다.
+    for (const [name, note] of [["df", `date +%s.%N >> ${fakes}/calls`], ["ps", ":"], ["cat", '[ "$1" = /proc/meminfo ] || exec /usr/bin/cat "$@"']]) {
+      writeFileSync(`${fakes}/${name}`, `#!/bin/sh\n${note}\n[ ! -e ${fakes}/${name}.out ] || exec ${fakes}/${name}.out\nexec /usr/bin/${name} "$@"\n`, { mode: 0o755 });
+    }
+    writeFileSync(`${home}/.bashrc`, `${readFileSync(`${home}/.bashrc`, "utf8")}PATH=${fakes}:$PATH\n`);
+    chownSync(fakes, uid, uid);
+  }
+
+  await test("시스템 1: CPU·메모리·디스크·네트워크·켜진 시간이 서버에서 잰 값과 맞는다", async () => {
+    await openMonitor();
+    // CPU 절반쯤과 네트워크를 일부러 쓴다. 192.0.2.1은 문서용으로 비워 둔 주소다.
+    const cores = Number(run("nproc", []));
+    for (let i = 0; i < Math.ceil(cores / 2); i++) start("sh", ["-c", "while :; do :; done"]);
+    start(process.execPath, ["-e", `
+      const socket = require("dgram").createSocket("udp4");
+      setInterval(() => { for (let i = 0; i < 20; i++) socket.send(Buffer.alloc(1200), 9, "192.0.2.1", () => {}); }, 20);`]);
+    await sleep(4000);
+    const read = () => {
+      const cpu = readFileSync("/proc/stat", "utf8").split("\n")[0].split(/\s+/).slice(1, 9).map(Number);
+      const total = cpu.reduce((a, b) => a + b);
+      const sent = readdirSync("/sys/class/net").filter((n) => existsSync(`/sys/class/net/${n}/device`))
+        .reduce((sum, n) => sum + Number(readFileSync(`/sys/class/net/${n}/statistics/tx_bytes`, "utf8")), 0);
+      return { busy: total - cpu[3] - cpu[4], total, sent, at: Date.now() };
+    };
+    const [before, count] = [read(), calls().length];
+    await until("세 번 갱신", () => calls().length >= count + 3, 15000);
+    await sleep(500);
+    const after = read();
+    const shown = await text(monitor);
+    const cpu = ((after.busy - before.busy) / (after.total - before.total)) * 100;
+    const shownCpu = parseInt(await text(`${monitor} .usage:first-child .usage-value`));
+    console.log(`      CPU 화면 ${shownCpu}%, 서버 ${cpu.toFixed(1)}%`);
+    assert.ok(Math.abs(shownCpu - cpu) <= 12, "CPU 사용률이 다르다");
+
+    const units = { B: 1, KB: 1024, MB: 1024 ** 2, GB: 1024 ** 3 };
+    const [, size, unit] = shown.match(/보내기 ([\d.]+) (\w+)\/초/);
+    const [shownSent, sent] = [size * units[unit], ((after.sent - before.sent) / (after.at - before.at)) * 1000];
+    console.log(`      보내기 화면 ${Math.round(shownSent)}, 서버 ${Math.round(sent)} B/초`);
+    assert.ok(sent > 100_000 && Math.abs(shownSent / sent - 1) < 0.35, "네트워크 속도가 다르다");
+
+    const [, total, used] = run("free", ["-b"]).split("\n")[1].split(/\s+/).map(Number);
+    const shownMemory = parseInt(await text(`${monitor} .usage:nth-child(2) .usage-value`));
+    assert.ok(Math.abs(shownMemory - (used / total) * 100) <= 3, `메모리 화면 ${shownMemory}%, free ${(used / total) * 100}%`);
+
+    const disk = await js("return [...document.querySelectorAll(arguments[0] + ' .disk')].find(d => d.querySelector('strong').textContent === '/').querySelector('span').textContent", monitor);
+    assert.ok(Math.abs(parseInt(disk) - parseInt(run("df", ["--output=pcent", "/"]).split("\n")[1])) <= 1);
+    const minutes = Math.floor(parseFloat(readFileSync("/proc/uptime", "utf8")) / 60);
+    const uptime = shown.match(/켜져 있던 시간(?:(\d+)일 )?(?:(\d+)시간)?\s?(?:(\d+)분)?/).slice(1).map((n) => Number(n ?? 0));
+    const shownMinutes = uptime[0] * 1440 + uptime[1] * 60 + uptime[2];
+    assert.ok(minutes - shownMinutes <= (uptime[0] ? 60 : 1) && shownMinutes <= minutes, `켜진 시간 ${shownMinutes}분, 서버 ${minutes}분`);
+    await shot("12-monitor");
+  });
+
+  await test("시스템 2: 3초마다 갱신하고, 보지 않을 때는 묻지 않는다", async () => {
+    await openMonitor();
+    const count = calls().length;
+    await until("네 번 갱신", () => calls().length >= count + 4, 20000);
+    const times = calls().slice(-3);
+    for (let i = 1; i < times.length; i++) {
+      const gap = times[i] - times[i - 1];
+      assert.ok(gap > 2.8 && gap < 5, `간격 ${gap}초`);
+    }
+    const points = () => js("return document.querySelector(arguments[0] + ' .usage-line').getAttribute('d').split(/[ML]/).length - 1", monitor);
+    assert.ok((await points()) >= 3);
+    const quiet = async (what) => {
+      await sleep(1500); // 이미 보낸 조회는 끝나게 둔다
+      const before = calls().length;
+      await sleep(5000);
+      assert.equal(calls().length, before, `${what} 묻지 않아야 한다`);
+    };
+    await click("시스템");
+    await quiet("화면을 닫으면");
+    await click("시스템");
+    await waitText(`${monitor} .usage-value`, "%");
+    await hostButton("편집 서버", "접속");
+    await waitScreen("$");
+    await quiet("다른 탭으로 가면");
+    await closeTab(true);
+    await waitText(`${monitor} .usage-value`, "%");
+    await waitText(`${monitor} .usage:first-child .usage-value`, "%"); // CPU는 두 번째 조회부터 나온다
+    const plot = await js("return document.querySelector(arguments[0] + ' .usage-plot')", monitor);
+    const half = await js("return Math.floor(arguments[0].clientWidth / 2) - 12", plot); // 오른쪽 끝은 스크롤 막대가 덮는다
+    await s("POST", "/actions", { actions: [{ type: "pointer", id: "mouse", actions: [{ type: "pointerMove", origin: plot, x: half, y: 0 }] }] });
+    await waitText(`${monitor} .usage-tip`, "%");
+    await shot("12-tip");
+  });
+
+  await test("시스템 3: 디스크와 메모리가 모자라면 색과 글로 알린다", async () => {
+    await openMonitor();
+    pretend("df", "#!/bin/sh\necho 'Type 1B-blocks Used Avail Mounted on\next4 1000000000 890000000 110000000 /\next4 1000000000 900000000 100000000 /mnt/내 자료'\n");
+    pretend("cat", "#!/bin/sh\necho 'MemTotal: 1000000 kB\nMemAvailable: 99000 kB'\n");
+    await waitText(`${monitor} .disk .warning`, "디스크가 거의 찼습니다. 95 MB 남았습니다.");
+    await waitText(`${monitor} .usage .warning`, "메모리가 부족합니다. 97 MB 남았습니다.");
+    const bad = await js("return [...document.querySelectorAll(arguments[0] + ' .disk')].map(d => [d.querySelector('strong').textContent, !!d.querySelector('.bad, .warning')])", monitor);
+    assert.deepEqual(bad, [["/", false], ["/mnt/내 자료", true]]);
+    await shot("12-warnings");
+    pretend("df", null);
+    pretend("cat", "#!/bin/sh\necho 'MemTotal: 1000000 kB\nMemAvailable: 100000 kB'\n");
+    await until("경고 사라짐", async () => !(await text(`${monitor} .usage .warning`)));
+    pretend("cat", null);
+  });
+
+  await test("시스템 4: 프로세스를 CPU나 메모리 순으로 보고 이름으로 찾는다", async () => {
+    run("cp", ["/bin/sh", `${home}/vt-busy`]);
+    const busy = start(`${home}/vt-busy`, ["-c", "while :; do :; done", "비밀번호=절대-보이면-안됨"], { uid, gid: uid });
+    const big = start(process.execPath, ["-e", "globalThis.a = Buffer.alloc(3e8, 1); process.title = 'vt-big'; setInterval(() => {}, 1000)"], { uid, gid: uid });
+    await openMonitor();
+    const number = (value) => { const [n, unit] = value.split(" "); return parseFloat(n) * 1024 ** ["B", "KB", "MB", "GB"].indexOf(unit); };
+    await until("바쁜 프로세스", async () => {
+      const row = (await processRows()).slice(0, 6).find((r) => r[1] === String(busy.pid));
+      return row && parseFloat(row[3]) > 2;
+    }, 15000);
+    const cpu = (await processRows()).map((r) => parseFloat(r[3])).filter((n) => !Number.isNaN(n));
+    assert.deepEqual(cpu, cpu.toSorted((a, b) => b - a));
+    await js("document.querySelector(arguments[0] + ' .processes').scrollIntoView()", monitor);
+    await shot("12-processes");
+    await click("메모리", monitor);
+    const memory = (await processRows()).map((r) => number(r[4]));
+    assert.deepEqual(memory, memory.toSorted((a, b) => b - a));
+    const shown = (await processRows()).find((r) => r[1] === String(big.pid));
+    assert.ok(number(shown[4]) > 2.8e8, shown.join());
+    await type(`${monitor} input`, "VT-B");
+    await until("찾기", async () => (await processRows()).every((r) => r[0].startsWith("vt-b")) && (await processRows()).length === 2);
+    assert.ok(!(await js("return document.body.innerHTML")).includes("절대-보이면"));
+    await pickProcess(busy.pid);
+    await shot("12-search");
+    await s("POST", `/element/${await find(`${monitor} input`)}/clear`, {});
+    await click("CPU", monitor);
+    busy.kill("SIGKILL");
+    big.kill("SIGKILL");
+  });
+
+  await test("시스템 5: 내 프로세스만 확인받고 종료하고, 안 끝나면 강제 종료를 따로 묻는다", async () => {
+    await openMonitor();
+    for (const name of ["vt-gentle", "vt-stubborn", "vt-other"]) run("cp", ["/bin/sh", `${home}/${name}`]);
+    const loop = "while :; do sleep 1; done";
+    const gentle = start(`${home}/vt-gentle`, ["-c", loop], { uid, gid: uid });
+    const stubborn = start(`${home}/vt-stubborn`, ["-c", `trap '' TERM; ${loop}`], { uid, gid: uid });
+    const other = start(`${home}/vt-other`, ["-c", loop]);
+    await type(`${monitor} input`, "vt-");
+    await pickProcess(other.pid);
+    await waitText(`${monitor} .processes > span`, "다른 계정의 프로세스");
+    assert.equal(await endButton(), true);
+
+    await pickProcess(gentle.pid);
+    await click("종료", monitor);
+    await waitText("dialog .command", `kill -TERM ${gentle.pid}`);
+    await shot("12-kill");
+    await click("취소", "dialog");
+    assert.ok(alive(gentle.pid), "취소하면 그대로 있어야 한다");
+    await click("종료", monitor);
+    await click("종료", "dialog");
+    await until("종료됨", () => !alive(gentle.pid));
+    await until("창 닫힘", () => js("return !document.querySelector('dialog')"));
+
+    await pickProcess(stubborn.pid);
+    await click("종료", monitor);
+    await click("종료", "dialog");
+    await waitText("dialog", "강제 종료할까요", 15000);
+    await waitText("dialog .command", `kill -KILL ${stubborn.pid}`);
+    assert.ok(alive(stubborn.pid), "묻기 전에 강제 종료하면 안 된다");
+    await shot("12-force");
+    await click("강제 종료", "dialog");
+    await until("강제 종료됨", () => !alive(stubborn.pid));
+    await until("창 닫힘", () => js("return !document.querySelector('dialog')"));
+    assert.ok(alive(other.pid));
+    await s("POST", `/element/${await find(`${monitor} input`)}/clear`, {});
+  });
+
+  await test("시스템 6: 일부 값을 못 읽거나 연결이 끊기면 이유를 보여주고 옛 값을 지운다", async () => {
+    await openMonitor();
+    pretend("df", "#!/bin/sh\nsleep 30\n");
+    pretend("ps", "#!/bin/sh\nexit 1\n");
+    pretend("cat", "#!/bin/sh\nexit 1\n");
+    await waitText(`${monitor} .disks`, "디스크 정보를 읽지 못했습니다", 15000);
+    await waitText(`${monitor} .processes`, "프로세스 목록을 읽지 못했습니다");
+    await waitText(`${monitor} .usage:nth-child(2)`, "/proc/meminfo를 읽지 못했습니다");
+    assert.equal(await js("return document.querySelectorAll(arguments[0] + ' :is(.disk, tbody tr)').length", monitor), 0);
+    assert.match(await text(`${monitor} .usage-value`), /%/, "읽은 값은 계속 보여야 한다");
+    await shot("12-partial");
+    for (const name of ["df", "ps", "cat"]) pretend(name, null);
+    await waitText(`${monitor} .disk`, "사용", 15000);
+
+    run("pkill", ["-KILL", "-u", USER, "sshd"]);
+    await waitText(".panel:not([hidden]) .banner", "연결이 끊어졌습니다");
+    await waitText(`${monitor} .status`, "접속하면");
+    assert.equal(await text(`${monitor} .usage-value`), "");
+    await shot("12-lost");
+    await click("다시 접속");
+    await waitText(`${monitor} .usage-value`, "%", 15000);
+    await closeTab(true);
+  });
+
   await test("기준 4: 지문이 바뀐 서버는 막고, 이전 지문을 지워야만 다시 접속된다", async () => {
     await startSshd(hostKeys[1]);
     await hostButton("Ed25519 키", "접속");
@@ -1500,6 +1725,7 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
     await closeTab(true);
   });
 } finally {
+  for (const child of children) child.kill("SIGKILL");
   await closeApp().catch(() => {});
   driver?.kill();
   sshd?.kill("SIGKILL");

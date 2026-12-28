@@ -46,6 +46,28 @@ export interface Screen {
   state: "attached" | "detached" | "dead";
 }
 
+export interface Process {
+  pid: number;
+  start: number;
+  name: string;
+  user: string;
+  mine: boolean;
+  ticks: number;
+  memory: number;
+}
+
+/** 서버가 켜진 뒤의 누적값. 읽지 못한 값은 null이다. */
+export interface ServerStatus {
+  root: boolean;
+  uptime: number | null;
+  cpu: { busy: number; total: number; cores: number | null } | null;
+  memory: { total: number; available: number; swapTotal: number; swapFree: number } | null;
+  /** 장치별로 [받은 양, 보낸 양] */
+  network: Record<string, [number, number]> | null;
+  disks: { path: string; size: number; used: number; available: number }[] | null;
+  processes: Process[] | null;
+}
+
 export interface RemoteDocument {
   path: string;
   text: string;
@@ -127,6 +149,10 @@ export const api = {
   createScreen: (sessionId: string, name: string) => invoke<Screen>("create_screen", { sessionId, name }),
   quitScreenCommand: (id: string) => invoke<string>("quit_screen_command", { id }),
   quitScreen: (sessionId: string, id: string) => invoke<void>("quit_screen", { sessionId, id }),
+  readStatus: (sessionId: string) => invoke<ServerStatus>("read_status", { sessionId }),
+  /** 끝났으면 true, 아직 실행 중이면 false */
+  killProcess: (sessionId: string, { pid, start }: Process, signal: "TERM" | "KILL") =>
+    invoke<boolean>("kill_process", { sessionId, pid, start, signal }),
   write: (sessionId: string, data: string) => invoke<void>("write", { sessionId, data }),
   resize: (sessionId: string, cols: number, rows: number) =>
     invoke<void>("resize", { sessionId, cols, rows }),

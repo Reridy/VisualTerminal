@@ -8,6 +8,7 @@ mod error;
 mod external;
 mod files;
 mod keys;
+mod monitor;
 mod ops;
 mod preview;
 mod screen;
@@ -378,6 +379,22 @@ async fn quit_screen(sessions: State<'_, Sessions>, session_id: String, id: Stri
     screen::quit(&sessions.lease(&session_id)?, &id).await
 }
 
+#[tauri::command]
+async fn read_status(sessions: State<'_, Sessions>, session_id: String) -> Result<monitor::Sample> {
+    monitor::sample(&sessions.lease(&session_id)?).await
+}
+
+#[tauri::command]
+async fn kill_process(
+    sessions: State<'_, Sessions>,
+    session_id: String,
+    pid: u32,
+    start: u64,
+    signal: monitor::Signal,
+) -> Result<bool> {
+    monitor::kill(&sessions.lease(&session_id)?, pid, start, signal).await
+}
+
 /// 이미 열린 탭의 연결로 screen 세션을 연다.
 #[tauri::command]
 async fn attach_screen(
@@ -648,6 +665,8 @@ fn main() {
             quit_screen_command,
             quit_screen,
             attach_screen,
+            read_status,
+            kill_process,
             transfer_conflicts,
             transfer,
             cancel_transfer,

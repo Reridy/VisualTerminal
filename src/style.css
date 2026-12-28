@@ -190,6 +190,54 @@ fieldset { flex-wrap: wrap; row-gap: 4px; }
 .hints { margin-top: auto; padding-top: 10px; border-top: 1px solid var(--line); font-size: 12.5px; }
 .hints dt { white-space: nowrap; }
 
+.monitor-pane { flex: 0 1 400px; min-width: 280px; min-height: 0; container-type: inline-size; overflow-y: auto; padding: 12px; background: var(--side); border-right: 1px solid var(--line); }
+.monitor-body { display: grid; gap: 14px; }
+.monitor-pane h3 { margin: 0; font-size: 14px; }
+.monitor-pane dl { font-size: 12.5px; }
+.monitor-pane dt { white-space: nowrap; }
+.monitor-pane .warning { color: var(--danger); font-weight: 600; word-break: keep-all; }
+.monitor-pane .warning:not(:empty)::before { content: "⚠ "; }
+.usages { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; }
+.usage { align-content: start; display: grid; grid-template-columns: 1fr auto; align-items: baseline; row-gap: 3px; }
+.usage-value { font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.usage > :is(.usage-plot, .usage-axis, small) { grid-column: 1 / -1; }
+.usage-plot { position: relative; height: 56px; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+.usage-plot > * { pointer-events: none; }
+.usage-plot svg { display: block; width: 100%; height: 100%; }
+.usage-plot path { vector-effect: non-scaling-stroke; }
+.usage-grid { stroke: var(--line); stroke-width: 1; }
+.usage-line { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.usage-area { fill: var(--accent); opacity: 0.12; }
+.usage.bad .usage-line { stroke: var(--danger); }
+.usage.bad .usage-area { fill: var(--danger); }
+.usage-cursor { position: absolute; inset-block: 0; width: 1px; background: var(--muted); }
+.usage small { word-break: keep-all; }
+.usage-tip { position: absolute; top: 4px; margin: 0 6px; padding: 1px 7px; background: var(--raised); border: 1px solid var(--line); border-radius: 5px; font-size: 12.5px; white-space: nowrap; }
+.usage-axis { display: flex; justify-content: space-between; color: var(--muted); font-size: 12px; }
+.disks { display: grid; gap: 8px; }
+.disk { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px; font-size: 12.5px; }
+.disk strong { font-weight: 400; overflow-wrap: anywhere; }
+.disk > :is(.meter, small) { grid-column: 1 / -1; }
+.meter { height: 6px; border-radius: 3px; background: var(--raised); overflow: hidden; }
+.meter div { height: 100%; border-radius: 3px; background: var(--accent); }
+.meter.bad div { background: var(--danger); }
+.processes { display: grid; gap: 6px; }
+.processes > span { font-size: 12.5px; color: var(--muted); word-break: keep-all; overflow-wrap: anywhere; }
+.process-tools input { padding: 3px 8px !important; }
+.process-tools button { padding: 3px 12px; }
+.processes .list { height: 320px; border: 1px solid var(--line); border-radius: 6px; }
+.processes .list th { padding: 5px 8px; font-weight: 400; color: var(--muted); font-size: 12.5px; }
+.processes .list th:has(button) { padding: 0; }
+.processes .list th:nth-child(2) { width: 68px; }
+.processes .list th:nth-child(3) { width: 72px; }
+.processes .list th:nth-child(4) { width: 62px; }
+.processes .list th:nth-child(5) { width: 74px; }
+.processes .list :is(th, td):nth-child(n + 4), .processes .list th button { text-align: right; }
+.processes .list td { overflow: hidden; text-overflow: ellipsis; }
+.processes .name { font-size: 13px; padding: 3px 8px; }
+.processes .name::before { content: none; }
+@container (max-width: 359px) { .processes .extra { display: none; } .usages { grid-template-columns: minmax(0, 1fr); } }
+
 .tab.document::before { border-radius: 2px; background: none; border: 1px solid var(--muted); height: 11px; }
 .tab.document.unsaved::before { background: var(--accent); border-color: var(--accent); }
 .document-panel .tools { align-items: center; }
