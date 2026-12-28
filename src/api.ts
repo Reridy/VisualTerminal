@@ -68,6 +68,12 @@ export interface Properties {
   target: string | null;
 }
 
+export type Preview =
+  | { kind: "text"; text: string; partial: boolean }
+  | { kind: "image"; url: string }
+  | { kind: "big" }
+  | { kind: "none" };
+
 export interface Trashed {
   id: string;
   path: string;
@@ -171,6 +177,21 @@ export const api = {
     },
     onProgress: (p: Progress) => void,
   ) => invoke<Outcome>("paste_files", { ...args, onProgress: new Channel<Progress>(onProgress) }),
+  packFiles: (args: {
+    sessionId: string;
+    transferId: string;
+    dir: string;
+    names: string[];
+    target: string;
+    format: "zip" | "tarGz";
+  }) => invoke<void>("pack_files", args),
+  unpackFile: (args: { sessionId: string; transferId: string; dir: string; name: string }) =>
+    invoke<string>("unpack_file", args),
+  previewFile: (sessionId: string, path: string, big: boolean) =>
+    invoke<Preview>("preview_file", { sessionId, path, big }),
+  listFavorites: (hostId: string) => invoke<string[]>("list_favorites", { hostId }),
+  setFavorite: (hostId: string, path: string, on: boolean) =>
+    invoke<string[]>("set_favorite", { hostId, path, on }),
   searchFiles: (sessionId: string, dir: string, query: string) =>
     invoke<{ entries: FileEntry[]; partial: boolean }>("search_files", { sessionId, dir, query }),
   fileProperties: (sessionId: string, path: string) =>

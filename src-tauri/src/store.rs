@@ -78,8 +78,11 @@ pub struct Store {
 
 const HOSTS: &str = "hosts.json";
 const KNOWN: &str = "known_hosts.json";
+const FAVORITES: &str = "favorites.json";
 
 type Known = BTreeMap<String, String>;
+/// 서버의 id마다 즐겨 찾는 폴더
+type Favorites = BTreeMap<String, Vec<String>>;
 
 fn known_id(address: &str, port: u16) -> String {
     format!("{}:{port}", address.to_lowercase())
@@ -150,7 +153,30 @@ impl Store {
         let _guard = self.lock.lock().unwrap();
         let mut hosts: Vec<Host> = self.read(HOSTS)?;
         hosts.retain(|h| h.id != id);
-        self.write(HOSTS, &hosts)
+        self.write(HOSTS, &hosts)?;
+        let mut favorites: Favorites = self.read(FAVORITES)?;
+        if favorites.remove(id).is_some() {
+            self.write(FAVORITES, &favorites)?;
+        }
+        Ok(())
+    }
+
+    pub fn favorites(&self, id: &str) -> Result<Vec<String>> {
+        let _guard = self.lock.lock().unwrap();
+        Ok(self.read::<Favorites>(FAVORITES)?.remove(id).unwrap_or_default())
+    }
+
+    pub fn set_favorite(&self, id: &str, path: &str, on: bool) -> Result<Vec<String>> {
+        let _guard = self.lock.lock().unwrap();
+        let mut favorites: Favorites = self.read(FAVORITES)?;
+        let list = favorites.entry(id.to_owned()).or_default();
+        list.retain(|p| p != path);
+        if on {
+            list.push(path.to_owned());
+        }
+        let list = list.clone();
+        self.write(FAVORITES, &favorites)?;
+        Ok(list)
     }
 
     pub fn known_key(&self, address: &str, port: u16) -> Result<Option<String>> {
@@ -212,6 +238,21 @@ mod tests {
 
         store.delete_host(&saved.id).unwrap();
         assert!(store.hosts().unwrap().is_empty());
+    }
+
+    #[test]
+    fn favorites_belong_to_a_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().into());
+        let (saved, _) = store.save_host(host()).unwrap();
+        store.set_favorite(&saved.id, "/a", true).unwrap();
+        store.set_favorite(&saved.id, "/b", true).unwrap();
+        assert_eq!(store.set_favorite(&saved.id, "/a", true).unwrap(), ["/b", "/a"], "두 번 넣어도 하나다");
+        assert_eq!(store.set_favorite(&saved.id, "/b", false).unwrap(), ["/a"]);
+        assert_eq!(Store::new(dir.path().into()).favorites(&saved.id).unwrap(), ["/a"]);
+        assert!(store.favorites("other").unwrap().is_empty());
+        store.delete_host(&saved.id).unwrap();
+        assert!(store.favorites(&saved.id).unwrap().is_empty());
     }
 
     #[test]

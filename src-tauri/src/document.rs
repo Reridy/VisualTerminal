@@ -122,7 +122,17 @@ pub async fn resolve(sftp: &SftpSession, path: &str) -> Result<SftpString> {
     Ok(path)
 }
 
+/// 일반 파일인지 확인하고 크기를 돌려준다. 파이프나 장치를 열면 서버의 SFTP가 그 자리에서 멈춘다.
+pub async fn regular(sftp: &SftpSession, path: &SftpString) -> Result<u64> {
+    let meta = sftp.metadata(path).await.map_err(explain)?;
+    if meta.file_type().is_other() {
+        return Err(failed("파이프나 장치 같은 특수 파일이라 열 수 없습니다."));
+    }
+    Ok(meta.len())
+}
+
 pub async fn read(sftp: &SftpSession, path: &SftpString, limit: u64) -> Result<Option<Vec<u8>>> {
+    regular(sftp, path).await?;
     let mut bytes = vec![];
     let file = sftp.open(path).await.map_err(explain)?;
     file.take(limit + 1)

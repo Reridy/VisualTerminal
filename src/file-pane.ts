@@ -1,8 +1,10 @@
 import { open } from "@tauri-apps/plugin-dialog";
 import { api, toAppError, type Direction, type FileEntry, type Outcome, type Policy, type Progress } from "./api";
+import { setFavorite } from "./folder-tree";
+import type { Target } from "./preview-pane";
 import { button, el, notify, showDialog, showMenu, type MenuItem } from "./dom";
 import { askPolicy, confirmErase, reportFailures, showProperties, showTrash } from "./file-dialogs";
-import { describe, formatDate, formatSize, join, localNow, parent, paths, quote } from "./file-util";
+import { baseName, describe, formatDate, formatSize, join, localNow, parent, paths, quote } from "./file-util";
 
 type SortKey = "name" | "size" | "modified";
 
@@ -21,27 +23,43 @@ const HIDDEN = /(^|\/)\./;
 /** 이만큼 움직여야 클릭이 아니라 끌기로 본다. */
 const DRAG_START = 6;
 
+const ARCHIVE = /\.(zip|tar|tgz|tar\.(gz|xz|bz2))$/i;
+
+interface Surroundings {
+  hostId: string;
+  /** 진행 중인 작업을 보여줄 곳 */
+  transfers: HTMLElement;
+  openFile: (path: string) => void;
+  openTab: (path: string) => void;
+  isFavorite: (path: string) => boolean;
+  /** 폴더를 새로 읽었다. */
+  listed: (entries: FileEntry[]) => void;
+  /** 보는 폴더, 선택, 숨김 파일 보기 중 하나가 바뀌었다. */
+  viewed: () => void;
+  /** 이 폴더들의 내용을 바꿨다. null이면 어디가 바뀌었는지 모른다. */
+  changed: (dirs: string[] | null) => void;
+}
+
+/** 폴더 하나를 보여주는 화면. 폴더 탭마다 하나씩 있다. */
 export class FilePane {
   readonly element: HTMLElement;
-  readonly splitter = el("div", { className: "splitter" });
   private readonly pathInput = el("input", { name: "path", spellcheck: false, autocomplete: "off" });
   private readonly rows = el("tbody");
   private readonly message = el("p", { className: "status" });
   private readonly command = el("code");
-  private readonly transfers = el("div", { className: "transfers" });
   private readonly showHidden = el("input", { type: "checkbox", name: "showHidden" });
   private readonly searchInput = el("input", { name: "search", type: "search", placeholder: "이 폴더 아래에서 이름 찾기", autocomplete: "off", spellcheck: false });
   private readonly list: HTMLElement;
   private readonly back = button("←", () => this.travel(-1), "square");
   private readonly forward = button("→", () => this.travel(1), "square");
   private readonly up = button("↑", () => void this.go(parent(this.path)), "square");
+  private readonly star = button("☆", () => void setFavorite(this.around.hostId, this.path, !this.around.isFavorite(this.path)), "square");
   private readonly openButton = button("열기", () => this.openSelected());
   private readonly renameButton = button("이름 변경", () => void this.rename());
   private readonly needAny: HTMLButtonElement[];
   private readonly headers: Record<SortKey, HTMLButtonElement>;
 
   private sessionId: string | null = null;
-  private path = "";
   private entries: FileEntry[] = [];
   private selected = new Set<string>();
   /** Shift로 넓히는 선택의 시작과, 방향키가 있는 곳 */
@@ -56,9 +74,12 @@ export class FilePane {
   private request = 0;
 
   constructor(
-    private readonly hostId: string,
-    private readonly openFile: (path: string) => void,
+    private readonly around: Surroundings,
+    /** 보고 있는 폴더. 비어 있으면 홈 폴더로 간다. */
+    private path: string,
+    showHidden: boolean,
   ) {
+    this.showHidden.checked = showHidden;
     this.message.setAttribute("role", "status");
     this.pathInput.setAttribute("aria-label", "현재 폴더");
     const refresh = button("⟳", () => void this.refresh(), "square");
@@ -69,7 +90,7 @@ export class FilePane {
       node.setAttribute("aria-label", label);
       node.title = `${label} (${shortcut})`;
     }
-    const pathForm = el("form", { className: "path" }, this.back, this.forward, this.up, this.pathInput, refresh);
+    const pathForm = el("form", { className: "path" }, this.back, this.forward, this.up, this.pathInput, this.star, refresh);
     pathForm.addEventListener("submit", (e) => {
       e.preventDefault();
       void this.go(this.pathInput.value);
@@ -122,7 +143,6 @@ export class FilePane {
       toolbar,
       this.list,
       this.message,
-      this.transfers,
       el("div", { className: "shown-command" }, el("small", {}, "같은 일을 하는 명령어"), this.command),
     );
     this.element.setAttribute("aria-label", "서버 파일");
@@ -132,14 +152,7 @@ export class FilePane {
       if (e.button === 4) this.travel(1);
     });
 
-    this.splitter.addEventListener("pointerdown", (e) => {
-      this.splitter.setPointerCapture(e.pointerId);
-      const start = e.clientX - this.element.offsetWidth;
-      const move = (m: PointerEvent) => (this.element.style.width = `${m.clientX - start}px`);
-      this.splitter.addEventListener("pointermove", move);
-      this.splitter.addEventListener("lostpointercapture", () => this.splitter.removeEventListener("pointermove", move), { once: true });
-    });
-    this.updateButtons();
+    this.updateStar();
   }
 
   attach(sessionId: string) {
@@ -152,7 +165,37 @@ export class FilePane {
     this.request++;
   }
 
-  private refresh() {
+  get location() {
+    return this.path;
+  }
+
+  get hiddenShown() {
+    return this.showHidden.checked;
+  }
+
+  /** 하나만 골랐을 때 그 파일 */
+  get single(): Target | null {
+    const entry = this.selected.size === 1 && this.entries.find((e) => this.selected.has(e.name));
+    return entry ? { path: join(this.path, entry.name), entry } : null;
+  }
+
+  focus() {
+    this.list.focus({ preventScroll: true });
+  }
+
+  setIcons(on: boolean) {
+    this.list.classList.toggle("icons", on);
+  }
+
+  updateStar() {
+    const on = this.around.isFavorite(this.path);
+    this.star.textContent = on ? "★" : "☆";
+    this.star.title = on ? "즐겨찾기에서 빼기" : "즐겨찾기에 추가";
+    this.star.setAttribute("aria-label", "즐겨찾기");
+    this.star.setAttribute("aria-pressed", String(on));
+  }
+
+  refresh() {
     return this.found ? this.search(this.found.query) : this.go(this.path || null, false);
   }
 
@@ -162,7 +205,7 @@ export class FilePane {
   }
 
   /** record: 지나온 길에 새로 적는다. step: 뒤로·앞으로 갈 때만, 성공하면 그만큼 자리를 옮긴다. */
-  private async go(path: string | null, record = true, step = 0) {
+  async go(path: string | null, record = true, step = 0) {
     if (!this.sessionId) return;
     const request = ++this.request;
     this.message.textContent = "불러오는 중입니다.";
@@ -179,6 +222,8 @@ export class FilePane {
       this.path = listing.path;
       this.entries = listing.entries;
       this.showCommand(`ls -la ${quote(this.path)}`);
+      this.around.listed(this.entries);
+      this.updateStar();
       this.render();
     } catch (e) {
       if (request !== this.request) return;
@@ -259,7 +304,7 @@ export class FilePane {
       return row;
     }
     row.title = entry.isLink ? `${entry.name} (링크)` : entry.name;
-    row.dataset.dir = entry.isDir ? "yes" : "";
+    if (entry.isDir && !this.found) row.dataset.drop = join(this.path, entry.name);
     row.classList.toggle("cut", this.isCut(entry.name));
     row.addEventListener("click", (e) => {
       this.list.focus({ preventScroll: true });
@@ -273,6 +318,9 @@ export class FilePane {
       this.updateSelection();
     });
     row.addEventListener("dblclick", () => this.openEntry(entry));
+    row.addEventListener("auxclick", (e) => {
+      if (e.button === 1 && entry.isDir) this.around.openTab(join(this.path, entry.name));
+    });
     return row;
   }
 
@@ -300,6 +348,14 @@ export class FilePane {
     this.rowOf(next)?.scrollIntoView({ block: "nearest" });
   }
 
+  /** 아이콘으로 볼 때 한 줄에 놓인 개수. 자세히 볼 때는 1이다. */
+  private columns() {
+    const rows = [...this.rows.rows];
+    if (!this.list.classList.contains("icons") || !rows.length) return 1;
+    const next = rows.findIndex((r) => r.offsetTop > rows[0].offsetTop);
+    return next < 0 ? rows.length : next;
+  }
+
   private rowOf(name: string) {
     return [...this.rows.rows].find((r) => r.dataset.name === name);
   }
@@ -323,15 +379,20 @@ export class FilePane {
       if (e.key === "Enter") return void this.properties(), true;
       return false;
     }
-    const page = Math.max(1, Math.floor(this.list.clientHeight / 30) - 1);
+    const columns = this.columns();
+    const height = this.rows.rows[0]?.offsetHeight || 30;
+    const page = Math.max(1, Math.floor(this.list.clientHeight / height) - 1) * columns;
+    if (columns > 1 && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+      return this.moveCursor(e.key === "ArrowLeft" ? -1 : 1, e.shiftKey), true;
+    }
     const run = {
       F2: () => void this.rename(),
       F5: () => void this.refresh(),
       Delete: () => void (e.shiftKey ? this.erase() : this.trash()),
       Enter: () => this.openSelected(),
       Backspace: () => void this.go(parent(this.path)),
-      ArrowDown: () => this.moveCursor(1, e.shiftKey),
-      ArrowUp: () => this.moveCursor(-1, e.shiftKey),
+      ArrowDown: () => this.moveCursor(columns, e.shiftKey),
+      ArrowUp: () => this.moveCursor(-columns, e.shiftKey),
       PageDown: () => this.moveCursor(page, e.shiftKey),
       PageUp: () => this.moveCursor(-page, e.shiftKey),
       Home: () => this.moveCursor(-Infinity, e.shiftKey),
@@ -358,6 +419,17 @@ export class FilePane {
       this.updateSelection();
     }
     const many = this.selected.size > 1;
+    const folder = usable && !many && this.entries.find((x) => x.name === name)?.isDir ? join(this.path, name) : null;
+    const inFolder: MenuItem[] = folder ? [
+      { label: "새 탭에서 열기", run: () => this.around.openTab(folder) },
+      this.around.isFavorite(folder)
+        ? { label: "즐겨찾기에서 빼기", run: () => void setFavorite(this.around.hostId, folder, false) }
+        : { label: "즐겨찾기에 추가", run: () => void setFavorite(this.around.hostId, folder, true) },
+    ] : [];
+    const unpack: MenuItem[] = usable && !many && !folder && ARCHIVE.test(name)
+      ? [{ label: "압축 풀기", run: () => void this.unpack(name) }] : [];
+    const sorts = ([["name", "이름순"], ["size", "크기순"], ["modified", "수정 날짜순"]] as const)
+      .map(([key, label]) => ({ label: `${label} 정렬`, run: () => this.sortBy(key) }));
     const paste: MenuItem = { label: "붙여넣기", hint: "Ctrl+V", disabled: !clip, run: () => void this.paste() };
     const items: (MenuItem | null)[] = this.found && usable ? [
       { label: "열기", hint: "Enter", disabled: many, run: () => this.openSelected() },
@@ -365,12 +437,15 @@ export class FilePane {
       { label: "속성", hint: "Alt+Enter", disabled: many, run: () => void this.properties() },
     ] : usable ? [
       { label: "열기", hint: "Enter", disabled: many, run: () => this.openSelected() },
+      ...inFolder,
       { label: "다운로드", run: () => void this.download() },
       null,
       { label: "잘라내기", hint: "Ctrl+X", run: () => this.copy(true) },
       { label: "복사", hint: "Ctrl+C", run: () => this.copy(false) },
       paste,
       null,
+      { label: "압축하기", run: () => void this.pack() },
+      ...unpack,
       { label: "이름 변경", hint: "F2", disabled: many, run: () => void this.rename() },
       { label: "휴지통으로 이동", hint: "Delete", run: () => void this.trash() },
       { label: "영구 삭제", hint: "Shift+Delete", run: () => void this.erase() },
@@ -385,6 +460,8 @@ export class FilePane {
         { label: "새 폴더", run: () => void this.makeDir() },
         { label: "파일 올리기", run: () => void this.pickUpload(false) },
         { label: "폴더 올리기", run: () => void this.pickUpload(true) },
+        null,
+        ...sorts,
         null,
         { label: "휴지통 열기", run: () => void this.openTrash() },
         { label: "이 폴더의 속성", run: () => void this.properties(this.path) },
@@ -419,8 +496,6 @@ export class FilePane {
     let label: HTMLElement | null = null;
     let target: HTMLElement | null = null;
     const names = () => [...this.selected];
-    const destination = () =>
-      !target ? null : target === this.up ? parent(this.path) : join(this.path, target.dataset.name!);
 
     const move = (e: PointerEvent) => {
       if (!label) {
@@ -436,9 +511,11 @@ export class FilePane {
       }
       target?.classList.remove("drop-target");
       const over = document.elementFromPoint(e.clientX, e.clientY);
-      const row = over?.closest<HTMLElement>("tr[data-dir=yes]");
-      target = over === this.up && this.path !== "/" ? this.up
-        : row && this.rows.contains(row) && !this.selected.has(row.dataset.name!) ? row : null;
+      // 폴더 줄, 상위 폴더 단추, 트리, 즐겨찾기, 폴더 탭에 놓을 수 있다.
+      const place = over?.closest<HTMLElement>("[data-drop]") ?? null;
+      const to = place?.dataset.drop;
+      const mine = place && this.element.closest(".explorer")?.contains(place);
+      target = mine && to && to !== this.path && !names().some((n) => join(this.path, n) === to) ? place : null;
       target?.classList.add("drop-target");
       label.textContent = `${describe(names())}${target ? (e.ctrlKey ? " 복사" : " 이동") : ""}`;
       label.style.transform = `translate(${e.clientX + 12}px, ${e.clientY + 12}px)`;
@@ -452,7 +529,7 @@ export class FilePane {
       label?.remove();
     };
     const up = (e: PointerEvent) => {
-      const to = label && destination();
+      const to = label && target?.dataset.drop;
       if (label) {
         // 놓을 때 생기는 클릭이 선택을 바꾸지 않게 한다.
         const swallow = (c: Event) => c.stopPropagation();
@@ -460,7 +537,7 @@ export class FilePane {
         setTimeout(() => window.removeEventListener("click", swallow, true));
       }
       stop();
-      if (to) void this.place({ hostId: this.hostId, dir: this.path, names: names(), moving: !e.ctrlKey }, to);
+      if (to) void this.place({ hostId: this.around.hostId, dir: this.path, names: names(), moving: !e.ctrlKey }, to);
     };
     const escape = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
@@ -474,12 +551,12 @@ export class FilePane {
   }
 
   private isCut(name: string) {
-    return !!clip?.moving && clip.hostId === this.hostId && clip.dir === this.path && !this.found && clip.names.includes(name);
+    return !!clip?.moving && clip.hostId === this.around.hostId && clip.dir === this.path && !this.found && clip.names.includes(name);
   }
 
   private copy(moving: boolean) {
     if (!this.selected.size || this.found) return;
-    clip = { hostId: this.hostId, dir: this.path, names: [...this.selected], moving };
+    clip = { hostId: this.around.hostId, dir: this.path, names: [...this.selected], moving };
     this.render();
     this.note(`${clip.names.length}개를 ${moving ? "잘라냈습니다" : "복사했습니다"}. 원하는 폴더에서 붙여넣으세요.`);
   }
@@ -487,7 +564,7 @@ export class FilePane {
   private async paste() {
     if (!clip) return this.note("복사하거나 잘라낸 파일이 없습니다.");
     if (this.found) return;
-    if (clip.hostId !== this.hostId) {
+    if (clip.hostId !== this.around.hostId) {
       await notify("붙여넣지 못했습니다", "다른 서버에서 복사한 파일입니다. 서버 사이의 복사는 아직 할 수 없으니, 다운로드한 뒤 올려 주세요.");
       return;
     }
@@ -514,6 +591,7 @@ export class FilePane {
           show(null, total > 1 ? `${name} ${verb} 중 (${done + 1}/${total})` : `${name} ${verb} 중`)));
       done = !outcome.cancelled && !outcome.failed.length;
       await this.refresh();
+      this.around.changed([dir, to]);
       this.showCommand(`${moving ? "mv" : "cp -a"} ${paths(dir, names)} ${quote(to)}`);
       this.note(outcome.cancelled ? `${verb}를 취소했습니다.` : `${outcome.files}개를 ${moving ? "옮겼습니다" : "복사했습니다"}.`);
     } catch (e) {
@@ -542,13 +620,88 @@ export class FilePane {
   }
 
   private async openTrash() {
-    if (this.sessionId && (await showTrash(this.sessionId))) await this.refresh();
+    if (!this.sessionId || !(await showTrash(this.sessionId))) return;
+    await this.refresh();
+    this.around.changed(null);
+  }
+
+  private async pack() {
+    const { sessionId, path } = this;
+    const names = [...this.selected];
+    if (!sessionId || !names.length || this.found) return;
+    const input = el("input", {
+      name: "fileName", required: true, autocomplete: "off", spellcheck: false,
+      value: names.length === 1 ? names[0] : baseName(path) || "압축",
+    });
+    const formats = ([["zip", "zip", ".zip (Windows에서 바로 열림)"], ["tarGz", "tar.gz", ".tar.gz (리눅스 권한과 링크를 그대로 보관)"]] as const)
+      .map(([value, extension, label], i) => ({ value, extension, label, radio: el("input", { type: "radio", name: "format", value, checked: i === 0 }) }));
+    const chosen = await showDialog<{ target: string; format: "zip" | "tarGz" }>({
+      title: `${describe(names)} 압축`,
+      body: [
+        el("label", { className: "field" }, el("span", {}, "이름"), input),
+        ...formats.map((f) => el("label", { className: "choice" }, f.radio, f.label)),
+      ],
+      confirm: "압축",
+      submit: async () => {
+        const { value, extension } = formats.find((f) => f.radio.checked)!;
+        const target = `${input.value.trim()}.${extension}`;
+        if ((await api.transferConflicts(sessionId, "upload", path, [target])).length) {
+          throw new Error(`'${target}'이(가) 이미 있습니다. 다른 이름을 써 주세요.`);
+        }
+        return { target, format: value };
+      },
+    });
+    if (!chosen) return;
+    const { target, format } = chosen;
+    const list = names.map((n) => quote(n.startsWith("-") ? `./${n}` : n)).join(" ");
+    await this.archive(path, names, "압축", (transferId) =>
+      api.packFiles({ sessionId, transferId, dir: path, names, target, format }).then(() => ({
+        done: `'${target}'을(를) 만들었습니다.`,
+        command: `cd ${quote(path)} && ${format === "zip" ? "zip -r -y" : "tar -czf"} ${quote(target)} ${list}`,
+      })));
+  }
+
+  private async unpack(name: string) {
+    const { sessionId, path } = this;
+    if (!sessionId) return;
+    await this.archive(path, [name], "압축 풀기", (transferId) =>
+      api.unpackFile({ sessionId, transferId, dir: path, name }).then((folder) => ({
+        done: `'${folder}' 폴더에 풀었습니다.`,
+        command: /\.zip$/i.test(name)
+          ? `unzip ${quote(join(path, name))} -d ${quote(join(path, folder))}`
+          : `mkdir ${quote(join(path, folder))} && tar -xf ${quote(join(path, name))} -C ${quote(join(path, folder))}`,
+      })));
+  }
+
+  private async archive(
+    path: string,
+    names: string[],
+    verb: string,
+    work: (transferId: string) => Promise<{ done: string; command: string }>,
+  ) {
+    let result: { done: string; command: string } | null = null;
+    try {
+      await this.runJob(names, verb, 500, async (transferId, show) => {
+        show(null, `${describe(names)} ${verb} 중`);
+        try {
+          result = await work(transferId);
+        } catch (e) {
+          if (toAppError(e).code !== "cancelled") throw e;
+        }
+        return { files: 1, failed: [], cancelled: !result };
+      });
+      const { done, command } = result ?? { done: `${verb}를 취소했습니다.`, command: "" };
+      await this.afterChange(path, command);
+      this.note(done);
+    } catch (e) {
+      await notify(`${verb}에 실패했습니다`, toAppError(e).message);
+    }
   }
 
   private openEntry(entry: FileEntry) {
     const path = join(this.path, entry.name);
     if (entry.isDir) void this.go(path);
-    else this.openFile(path);
+    else this.around.openFile(path);
   }
 
   private openSelected() {
@@ -565,7 +718,7 @@ export class FilePane {
     this.updateButtons();
   }
 
-  private updateButtons() {
+  updateButtons() {
     const one = this.selected.size === 1;
     this.openButton.disabled = !one;
     this.renameButton.disabled = !one || !!this.found;
@@ -573,6 +726,8 @@ export class FilePane {
     this.back.disabled = this.at <= 0;
     this.forward.disabled = this.at >= this.history.length - 1;
     this.up.disabled = this.path === "/";
+    this.up.dataset.drop = this.path === "/" ? "" : parent(this.path);
+    this.around.viewed();
   }
 
   private askName(title: string, confirm: string, value: string, submit: (name: string) => Promise<void>) {
@@ -598,7 +753,7 @@ export class FilePane {
     });
     if (!done) return;
     await this.afterChange(path, `touch ${paths(path, [created])}`);
-    this.openFile(join(path, created));
+    this.around.openFile(join(path, created));
   }
 
   private async makeDir() {
@@ -653,7 +808,8 @@ export class FilePane {
   /** 작업하는 동안 다른 폴더로 옮겨 갔으면 그 화면은 건드리지 않는다. */
   private async afterChange(path: string, command: string) {
     if (path === this.path) await this.refresh();
-    this.showCommand(command);
+    this.around.changed([path]);
+    if (command) this.showCommand(command);
   }
 
   private async pickUpload(directory: boolean) {
@@ -693,7 +849,10 @@ export class FilePane {
     } catch (e) {
       await notify(up ? "올리지 못했습니다" : "내려받지 못했습니다", toAppError(e).message);
     }
-    if (up && path === this.path) await this.refresh();
+    if (up) {
+      if (path === this.path) await this.refresh();
+      this.around.changed([path]);
+    }
     const remote = names.map((n) => `서버:${quote(join(path, n))}`).join(" ");
     this.showCommand(up ? `scp -r ${names.map(quote).join(" ")} 서버:${quote(path)}` : `scp -r ${remote} 다운로드폴더`);
   }
@@ -724,7 +883,7 @@ export class FilePane {
       void api.cancelTransfer(id);
     });
     const row = el("div", { className: "transfer" }, text, progress, stop);
-    const timer = setTimeout(() => this.transfers.append(row), delay);
+    const timer = setTimeout(() => this.around.transfers.append(row), delay);
     const finish = (message: string) => {
       clearTimeout(timer);
       text.textContent = message;
