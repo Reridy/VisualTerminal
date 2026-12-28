@@ -54,8 +54,35 @@ struct Connection {
     leases: AtomicUsize,
     /// 파일 화면을 처음 열 때 만들고 연결이 끝날 때까지 함께 쓴다.
     sftp: OnceCell<Arc<SftpSession>>,
-    /// 확인된 sudo 비밀번호와 확인한 때. 디스크에는 저장하지 않는다.
-    admin: Mutex<Option<(Zeroizing<String>, Instant)>>,
+    admin: Arc<AdminSecret>,
+}
+
+/// 확인된 sudo 비밀번호와 확인한 때. 디스크에는 저장하지 않는다.
+#[derive(Default)]
+struct AdminSecret(Mutex<Option<(Zeroizing<String>, Instant)>>);
+
+impl AdminSecret {
+    /// 다시 쓰지 않더라도 ttl이 지나면 메모리에서 지운다.
+    fn set(self: &Arc<Self>, password: Option<Zeroizing<String>>, ttl: Duration) {
+        let stored = password.is_some();
+        *self.0.lock().unwrap() = password.map(|p| (p, Instant::now()));
+        if stored {
+            let secret = Arc::downgrade(self);
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(ttl).await;
+                if let Some(secret) = secret.upgrade() {
+                    secret.get(ttl);
+                }
+            });
+        }
+    }
+
+    fn get(&self, ttl: Duration) -> Option<Zeroizing<String>> {
+        let mut secret = self.0.lock().unwrap();
+        // PC가 절전 상태였으면 타이머가 늦을 수 있어 여기서도 본다.
+        secret.take_if(|(_, since)| since.elapsed() >= ttl);
+        secret.as_ref().map(|(password, _)| password.clone())
+    }
 }
 
 /// sudo의 기본값과 같다.
@@ -71,13 +98,11 @@ impl Lease {
     }
 
     pub fn admin(&self) -> Option<Zeroizing<String>> {
-        let mut admin = self.0.admin.lock().unwrap();
-        admin.take_if(|(_, since)| since.elapsed() > ADMIN_TTL);
-        admin.as_ref().map(|(password, _)| password.clone())
+        self.0.admin.get(ADMIN_TTL)
     }
 
     pub fn set_admin(&self, password: Option<Zeroizing<String>>) {
-        *self.0.admin.lock().unwrap() = password.map(|p| (p, Instant::now()));
+        self.0.admin.set(password, ADMIN_TTL);
     }
 
     /// 터미널과 별개로 명령 하나를 실행하고 끝날 때까지 기다린다.
@@ -263,7 +288,7 @@ impl Sessions {
         on_data: Channel<InvokeResponseBody>,
         on_closed: Channel<Closed>,
     ) -> Result<String> {
-        let connection = Arc::new(Connection { handle, leases: AtomicUsize::new(0), sftp: OnceCell::new(), admin: Mutex::default() });
+        let connection = Arc::new(Connection { handle, leases: AtomicUsize::new(0), sftp: OnceCell::new(), admin: Arc::default() });
         self.open_on(connection, command, size, on_data, on_closed).await
     }
 
@@ -346,5 +371,20 @@ impl Sessions {
         let id = uuid::Uuid::new_v4().to_string();
         self.0.lock().unwrap().insert(id.clone(), Session { input, control, connection });
         Ok(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admin_password_is_erased_without_being_used_again() {
+        let secret = Arc::new(AdminSecret::default());
+        let ttl = Duration::from_millis(100);
+        secret.set(Some(Zeroizing::new("pw".into())), ttl);
+        assert_eq!(secret.get(ttl).as_deref().map(String::as_str), Some("pw"));
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(secret.0.lock().unwrap().is_none());
     }
 }

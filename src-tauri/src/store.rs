@@ -61,6 +61,11 @@ impl Host {
         Ok(self)
     }
 
+    /// 서버 지문을 함께 쓰는 주소인지
+    pub fn same_server(&self, other: &Self) -> bool {
+        known_id(&self.address, self.port) == known_id(&other.address, other.port)
+    }
+
     fn same_login(&self, other: &Self) -> bool {
         self.address == other.address
             && self.port == other.port

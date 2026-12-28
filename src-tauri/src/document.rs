@@ -156,24 +156,24 @@ pub async fn replace(sftp: &SftpSession, path: &SftpString, bytes: &[u8]) -> Res
         Err(e) => return Err(explain(e)),
     };
     let result = async {
-        let written = async {
-            file.write_all(bytes).await?;
-            file.shutdown().await
-        };
-        if let Err(e) = written.await {
+        if let Err(e) = file.write_all(bytes).await {
             return Err(write_error(sftp, path, e).await);
         }
+        // 주인과 권한은 이름이 아니라 열어 둔 파일에 준다. 남이 바꿀 수 있는 폴더에서는 이름이 다른 파일을 가리킬 수 있다.
         // 주인과 그룹이 달라지면 다른 프로그램이 읽지 못할 수 있다. 똑같이 만들 수 없으면 바꿔치기하지 않는다.
         let owner = |m: &FileAttributes| (m.uid, m.gid);
-        if owner(&sftp.metadata(&part).await.map_err(explain)?) != owner(&old) {
+        if owner(&file.metadata().await.map_err(explain)?) != owner(&old) {
             let same = FileAttributes { uid: old.uid, gid: old.gid, ..FileAttributes::empty() };
-            if sftp.set_metadata(&part, same).await.is_err() {
+            if file.set_metadata(same).await.is_err() {
                 return Ok(false);
             }
         }
         if let Some(mode) = old.permissions {
             let mode = FileAttributes { permissions: Some(mode & 0o7777), ..FileAttributes::empty() };
-            sftp.set_metadata(&part, mode).await.map_err(explain)?;
+            file.set_metadata(mode).await.map_err(explain)?;
+        }
+        if let Err(e) = file.shutdown().await {
+            return Err(write_error(sftp, path, e).await);
         }
         sftp.posix_rename(&part, path).await.map_err(explain)
     }

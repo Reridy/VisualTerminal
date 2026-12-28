@@ -39,14 +39,14 @@ pub struct KeyInfo {
 
 /// 보호 키를 두는 곳. 시험에서 바꿔 끼울 수 있게 나눴다.
 trait MasterStore: Send + Sync {
-    fn get(&self) -> Result<Option<String>>;
+    fn get(&self) -> Result<Option<Zeroizing<String>>>;
     fn set(&self, value: &str) -> Result<()>;
 }
 
 struct SystemStore;
 
 impl MasterStore for SystemStore {
-    fn get(&self) -> Result<Option<String>> {
+    fn get(&self) -> Result<Option<Zeroizing<String>>> {
         secrets::get(MASTER)
     }
     fn set(&self, value: &str) -> Result<()> {
@@ -147,7 +147,7 @@ impl Keys {
         }
 
         let master = match self.master.get()? {
-            Some(master) => Zeroizing::new(master),
+            Some(master) => master,
             // 보호 키만 사라진 상태에서 새로 만들면 기존 키를 영영 못 연다. 먼저 알린다.
             None if !keys.is_empty() => return Err(damaged()),
             None => {
@@ -208,7 +208,7 @@ impl Keys {
     pub fn open(&self, id: &str) -> Result<Zeroizing<String>> {
         let _guard = self.lock.lock().unwrap();
         self.find(id)?;
-        let master = Zeroizing::new(self.master.get()?.ok_or_else(damaged)?);
+        let master = self.master.get()?.ok_or_else(damaged)?;
         let file = fs::read(self.secret_file(id)).map_err(|_| damaged())?;
         let (nonce, sealed) = file.split_at_checked(NONCE_LEN).ok_or_else(damaged)?;
         let nonce = Nonce::try_assume_unique_for_key(nonce).map_err(|_| damaged())?;
@@ -251,19 +251,43 @@ pub fn install_command(public_key: &str) -> String {
     )
 }
 
+/// 로그인 셸이 무엇이든 글자 그대로 읽히게 한다. fish는 작은따옴표 안의 역슬래시도 해석하므로 따옴표 밖에 둔다.
 pub fn shell_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', r"'\''"))
+    let mut quoted = String::from("'");
+    for c in text.chars() {
+        match c {
+            '\'' => quoted.push_str(r"'\''"),
+            '\\' => quoted.push_str(r"'\\'"),
+            c => quoted.push(c),
+        }
+    }
+    quoted.push('\'');
+    quoted
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn quoted_text_is_never_read_by_the_shell() {
+        assert_eq!(shell_quote(r"a\'b"), r"'a'\\''\''b'");
+        #[cfg(target_os = "linux")]
+        for shell in ["sh", "bash", "fish"] {
+            for text in ["", "가 나", r"a\", r"\'; echo no; #", "$(id)`id`!*\n-x\\\\'\""] {
+                let command = format!("printf %s {}", shell_quote(text));
+                // 개발용 PC에 없는 셸은 건너뛴다. CI에는 모두 설치한다.
+                let Ok(output) = std::process::Command::new(shell).args(["-c", &command]).output() else { continue };
+                assert_eq!(String::from_utf8_lossy(&output.stdout), text, "{shell}");
+            }
+        }
+    }
+
     #[derive(Default)]
     struct Memory(Mutex<Option<String>>);
     impl MasterStore for Memory {
-        fn get(&self) -> Result<Option<String>> {
-            Ok(self.0.lock().unwrap().clone())
+        fn get(&self) -> Result<Option<Zeroizing<String>>> {
+            Ok(self.0.lock().unwrap().clone().map(Zeroizing::new))
         }
         fn set(&self, value: &str) -> Result<()> {
             *self.0.lock().unwrap() = Some(value.into());

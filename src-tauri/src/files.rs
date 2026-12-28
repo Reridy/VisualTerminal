@@ -260,12 +260,29 @@ pub async fn delete_one(sftp: &SftpSession, path: SftpString) -> Result<usize> {
     Ok(count)
 }
 
+/// 인터넷에서 받은 파일이라는 표시. Windows가 실행 전에 경고하고, Office가 매크로를 막고 '제한된 보기'로 연다.
+#[cfg(windows)]
+pub fn mark_untrusted(path: &Path) -> std::io::Result<()> {
+    let mut stream = path.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    std::fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n")
+}
+#[cfg(not(windows))]
+pub fn mark_untrusted(_: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// 글자의 방향을 바꾸는 보이지 않는 문자. exe 파일을 'png'로 끝나는 것처럼 보이게 할 수 있다.
+fn turns_text(c: char) -> bool {
+    matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
 /// 서버가 준 이름을 내 PC에서 안전한 파일 이름으로 바꾼다.
 /// 악의적인 서버가 `..\..\`나 `C:` 같은 이름으로 다른 폴더에 쓰지 못하게 한다.
 pub fn local_name(name: &[u8]) -> String {
     let mut safe: String = String::from_utf8_lossy(name)
         .chars()
-        .map(|c| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { '_' } else { c })
+        .map(|c| if c.is_control() || turns_text(c) || r#"<>:"/\|?*"#.contains(c) { '_' } else { c })
         .collect();
     // Windows는 끝의 점과 빈칸을 조용히 떼어 다른 이름으로 만든다.
     while safe.ends_with(['.', ' ']) {
@@ -346,6 +363,7 @@ enum CopyError {
     Write(std::io::Error),
 }
 
+/// 마지막 쓰기의 실패는 부른 쪽에서 닫거나 비워 봐야 안다.
 async fn copy(
     from: &mut (impl AsyncRead + Unpin),
     to: &mut (impl AsyncWrite + Unpin),
@@ -356,8 +374,7 @@ async fn copy(
         control.check().map_err(CopyError::Cancelled)?;
         let n = from.read(&mut buffer).await.map_err(CopyError::Read)?;
         if n == 0 {
-            // SFTP 쓰기는 응답을 나중에 받는다. 닫아 봐야 마지막 쓰기의 실패를 안다.
-            return to.shutdown().await.map_err(CopyError::Write);
+            return Ok(());
         }
         to.write_all(&buffer[..n]).await.map_err(CopyError::Write)?;
         control.advance(n as u64);
@@ -502,13 +519,17 @@ async fn upload_item(
             Err(CopyError::Read(e)) => return Err(local_error(e)),
             Err(CopyError::Write(e)) => return Err(write_error(sftp, &target, e).await),
         }
-        let Some(old) = &existing else {
+        if let Some(mode) = existing.as_ref().and_then(|old| old.permissions) {
+            // 이름이 아니라 열어 둔 파일에 준다. 남이 바꿀 수 있는 폴더에서는 이름이 다른 파일을 가리킬 수 있다.
+            let mode = FileAttributes { permissions: Some(mode & 0o7777), ..FileAttributes::empty() };
+            file.set_metadata(mode).await.map_err(explain)?;
+        }
+        if let Err(e) = file.shutdown().await {
+            return Err(write_error(sftp, &target, e).await);
+        }
+        if existing.is_none() {
             // 그사이 같은 이름이 생겼으면 서버가 거절한다.
             return sftp.rename(&part, &target).await.map_err(explain);
-        };
-        if let Some(mode) = old.permissions {
-            let mode = FileAttributes { permissions: Some(mode & 0o7777), ..FileAttributes::empty() };
-            sftp.set_metadata(&part, mode).await.map_err(explain)?;
         }
         if !sftp.posix_rename(&part, &target).await.map_err(explain)? {
             sftp.remove_file(&target).await.map_err(explain)?;
@@ -616,9 +637,15 @@ async fn download_item(
     let mut source = sftp.open(&item.from).await.map_err(explain)?;
     let part = item.to.with_file_name(format!(".vt-{}.part", uuid::Uuid::new_v4().simple()));
     let mut file = tokio::fs::File::create_new(&part).await.map_err(local_error)?;
-    let result = match copy(&mut source, &mut file, control).await {
+    let copied = match copy(&mut source, &mut file, control).await {
+        Ok(()) => file.flush().await.map_err(CopyError::Write),
+        e => e,
+    };
+    let result = match copied {
         Ok(()) => {
             drop(file);
+            // FAT처럼 표시를 붙일 수 없는 디스크에도 받을 수는 있어야 한다.
+            let _ = mark_untrusted(&part);
             tokio::fs::rename(&part, &item.to).await.map_err(local_error)
         }
         Err(e) => {
@@ -640,6 +667,20 @@ async fn download_item(
 mod tests {
     use super::*;
 
+    /// 표시는 임시 이름의 파일에 붙이므로, 이름을 바꿔도 따라가야 한다.
+    #[cfg(windows)]
+    #[test]
+    fn download_mark_survives_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let (part, done) = (dir.path().join("a.part"), dir.path().join("a.exe"));
+        std::fs::write(&part, "x").unwrap();
+        mark_untrusted(&part).unwrap();
+        std::fs::rename(&part, &done).unwrap();
+        let mut mark = done.into_os_string();
+        mark.push(":Zone.Identifier");
+        assert!(std::fs::read_to_string(mark).unwrap().contains("ZoneId=3"));
+    }
+
     #[test]
     fn hostile_remote_names_stay_inside_the_folder() {
         for (remote, local) in [
@@ -656,6 +697,7 @@ mod tests {
             ("com1.log", "_com1.log"),
             ("com10", "com10"),
             ("a\nb", "a_b"),
+            ("사진\u{202e}gnp.exe", "사진_gnp.exe"),
         ] {
             let safe = local_name(remote.as_bytes());
             assert_eq!(safe, local, "{remote:?}");

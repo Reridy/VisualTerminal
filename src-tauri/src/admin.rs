@@ -18,27 +18,63 @@ exec cat -- "$1""#;
 /// $1 경로, $2 열었을 때의 해시(비교하지 않으면 -), $3 새 내용의 해시, $4 구분 줄, $5 검사 여부
 ///
 /// - sudo가 비밀번호를 읽지 않는 서버에서는 비밀번호 줄이 그대로 남으므로 구분 줄까지 버린다.
+/// - 새 내용은 root만 볼 수 있는 곳에 먼저 다 받아서 확인한다.
 /// - 백업은 다른 폴더에 둔다. sites-enabled나 sudoers.d처럼 폴더 안의 파일을 모두 읽는 곳이 있다.
+/// - root로 바꿔치기하는 것은 그 폴더를 root와 접속한 사용자만 바꿀 수 있을 때뿐이다(safe).
+///   그 밖의 폴더에서는 root를 내려놓고 파일 주인의 권한으로 제자리에 쓴다(as).
 const WRITE: &str = r#"set -eu
 umask 077
 while IFS= read -r line; do [ "$line" != "$4" ] || break; done
-[ -f "$1" ] || exit 40
-[ "$2" = - ] || [ "$(sha256sum < "$1" | cut -d" " -f1)" = "$2" ] || exit 41
-new=$(mktemp -- "$(dirname -- "$1")/.vt-XXXXXXXX")
-trap 'rm -f -- "$new"' EXIT
-cat > "$new"
-[ "$(sha256sum < "$new" | cut -d" " -f1)" = "$3" ] || exit 42
+[ -f "$1" ] && [ ! -L "$1" ] || exit 40
+me=${SUDO_UID:-0} mine=
+[ "$(id -un -- "$me")" != "$(id -gn -- "$me")" ] || mine=$(id -g -- "$me")
+safe() {
+  dir=$1
+  while [ -n "$dir" ]; do
+    dir=${dir%/*}
+    [ ! -L "${dir:-/}" ] || return 1
+    set -- $(stat -c '%u %g %a' -- "${dir:-/}")
+    [ "$1" = 0 ] || [ "$1" = "$me" ] || return 1
+    [ $((0$3 & 2)) = 0 ] || return 1
+    [ $((0$3 & 020)) = 0 ] || [ "$2" = "$mine" ] || return 1
+  done
+}
+as() { "$@"; }
+if safe "$1"; then safe=yes; else
+  safe=no
+  owner=$(stat -c %u -- "$1") group=$(stat -c %g -- "$1")
+  [ "$owner" != 0 ] || exit 46
+  if known=$(id -g -- "$owner" 2>/dev/null); then
+    as() { setpriv --reuid "$owner" --regid "$known" --init-groups --no-new-privs -- "$@"; }
+  else
+    as() { setpriv --reuid "$owner" --regid "$group" --clear-groups --no-new-privs -- "$@"; }
+  fi
+fi
+hash() { sha256sum | cut -d" " -f1; }
+new= stage=$(mktemp /tmp/.vt-XXXXXXXX)
+trap 'rm -f -- "$stage" ${new:+"$new"}' EXIT
+cat > "$stage"
+[ "$(hash < "$stage")" = "$3" ] || exit 42
+[ "$2" = - ] || [ "$(as cat -- "$1" | hash)" = "$2" ] || exit 41
 case "$1" in
-  /etc/sudoers|/etc/sudoers.d/*) visudo -cf "$new" >&2 || exit 45 ;;
-  /etc/ssh/sshd_config) [ "$5" = no ] || /usr/sbin/sshd -t -f "$new" >&2 || exit 43 ;;
-  /etc/fstab) [ "$5" = no ] || findmnt --verify --tab-file "$new" >&2 || exit 43 ;;
+  /etc/sudoers|/etc/sudoers.d/*) visudo -cf "$stage" >&2 || exit 45 ;;
+  /etc/ssh/sshd_config) [ "$5" = no ] || /usr/sbin/sshd -t -f "$stage" >&2 || exit 43 ;;
+  /etc/fstab) [ "$5" = no ] || findmnt --verify --tab-file "$stage" >&2 || exit 43 ;;
 esac
 backup="/var/backups/visualterminal$1.$(date +%Y%m%d-%H%M%S)"
 mkdir -p -- "$(dirname -- "$backup")"
-cp -p -- "$1" "$backup"
-cp --attributes-only --preserve=all -- "$1" "$new"
-touch -- "$new"
-mv -f -- "$new" "$1"
+if [ "$safe" = yes ]; then
+  cp -p -- "$1" "$backup"
+  new=$(mktemp -- "$(dirname -- "$1")/.vt-XXXXXXXX")
+  cat -- "$stage" > "$new"
+  cp --attributes-only --preserve=all -- "$1" "$new"
+  touch -- "$new"
+  mv -f -- "$new" "$1"
+else
+  put() { as sh -c 'cat > "$1"' sh "$1"; }
+  as cat -- "$1" > "$backup"
+  put "$1" < "$stage" && [ "$(as cat -- "$1" | hash)" = "$3" ] || { put "$1" < "$backup" || :; exit 47; }
+fi
 printf %s "$backup""#;
 
 fn command(script: &str, args: &[&str]) -> String {
@@ -100,6 +136,14 @@ fn check(server: &Lease, output: RawOutput) -> Result<Vec<u8>> {
             "failed",
             format!("문법이 틀려 저장하지 않았습니다. 그대로 저장하면 sudo를 쓸 수 없게 됩니다.\n{detail}"),
         ),
+        Some(46) => AppError::new(
+            "failed",
+            "다른 계정도 바꿀 수 있는 폴더에 있는 root의 파일이라, 안전하게 저장할 수 없어 멈췄습니다. 서버의 파일은 그대로입니다. 폴더의 주인과 권한을 확인해 주세요.",
+        ),
+        Some(47) => AppError::new(
+            "failed",
+            format!("파일 주인의 권한으로 저장하지 못해 원래 내용으로 되돌렸습니다. 파일의 권한과 남은 디스크 공간을 확인해 주세요. {detail}"),
+        ),
         _ if ["ncorrect", "no password", "try again"].iter().any(|s| detail.contains(s)) => {
             server.set_admin(None);
             locked()
@@ -127,4 +171,72 @@ pub async fn write(
     let args = [path, expected.unwrap_or("-"), &version(bytes), &marker, if skip_check { "no" } else { "yes" }];
     let backup = check(server, run(server, &password, WRITE, &args, &input).await?)?;
     Ok(String::from_utf8_lossy(&backup).into_owned())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        io::Write,
+        os::unix::fs::{chown, symlink, MetadataExt, PermissionsExt},
+        path::Path,
+        process::{Command, Stdio},
+    };
+
+    const OTHER: u32 = 65534;
+
+    fn save(path: &Path, text: &str) -> Option<i32> {
+        let mut shell = Command::new("sh")
+            .args(["-c", WRITE, "sh", path.to_str().unwrap(), "-", &version(text.as_bytes()), "MARK", "yes"])
+            .env_remove("SUDO_UID")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        // 먼저 거절하고 끝나면 다 쓰지 못할 수 있다.
+        let _ = write!(shell.stdin.take().unwrap(), "pw\nMARK\n{text}");
+        shell.wait().unwrap().code()
+    }
+
+    fn put(path: &Path, text: &str, owner: u32) {
+        fs::write(path, text).unwrap();
+        chown(path, Some(owner), Some(owner)).unwrap();
+    }
+
+    /// root의 파일을 바꾸므로 root일 때만 시험한다. 전체 시험(e2e)도 같은 경우를 다룬다.
+    #[test]
+    fn root_only_replaces_files_in_folders_others_cannot_change() {
+        if fs::metadata("/proc/self").unwrap().uid() != 0 {
+            return;
+        }
+        let base = tempfile::Builder::new().prefix("vt-admin-").tempdir_in("/root").unwrap();
+        let backups = format!("/var/backups/visualterminal{}", base.path().display());
+        let safe = base.path().join("app.conf");
+        put(&safe, "old", OTHER);
+        fs::set_permissions(&safe, fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(save(&safe, "new"), Some(0));
+        let meta = fs::metadata(&safe).unwrap();
+        assert_eq!((fs::read_to_string(&safe).unwrap().as_str(), meta.uid(), meta.mode() & 0o777), ("new", OTHER, 0o640));
+
+        // /tmp는 누구나 쓸 수 있어 그 아래는 모두 '남이 바꿀 수 있는 폴더'다.
+        let shared = tempfile::Builder::new().prefix("vt-admin-").tempdir_in("/tmp").unwrap();
+        fs::set_permissions(shared.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let theirs = shared.path().join("site.conf");
+        put(&theirs, "old", OTHER);
+        let inode = fs::metadata(&theirs).unwrap().ino();
+        assert_eq!(save(&theirs, "new"), Some(0));
+        let meta = fs::metadata(&theirs).unwrap();
+        assert_eq!((fs::read_to_string(&theirs).unwrap().as_str(), meta.uid(), meta.ino()), ("new", OTHER, inode));
+        let rooted = shared.path().join("root.conf");
+        put(&rooted, "old", 0);
+        assert_eq!(save(&rooted, "new"), Some(46));
+        assert_eq!(fs::read_to_string(&rooted).unwrap(), "old");
+        let link = shared.path().join("link.conf");
+        symlink(&safe, &link).unwrap();
+        assert_eq!(save(&link, "x"), Some(40));
+
+        let _ = fs::remove_dir_all(backups);
+        let _ = fs::remove_dir_all(format!("/var/backups/visualterminal{}", shared.path().display()));
+    }
 }

@@ -15,7 +15,7 @@ jobs:
         with: { node-version: 22, cache: npm }
       - run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev webkit2gtk-driver xvfb openssh-server nano fonts-noto-cjk xclip screen
+          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev webkit2gtk-driver xvfb openssh-server nano fonts-noto-cjk xclip screen fish
       - run: npm ci
       - run: cargo test --locked
         working-directory: src-tauri
@@ -51,6 +51,8 @@ jobs:
   # main에 새 버전 번호가 올라오면 서명해서 배포한다.
   release:
     needs: [test, windows]
+    # 저장소 Settings → Environments → release에서 승인할 사람과 main 브랜치 제한을 정한다.
+    environment: release
     if: github.ref == 'refs/heads/main' && vars.TAURI_UPDATER_PUBKEY != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 10
