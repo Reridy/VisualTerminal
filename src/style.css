@@ -117,10 +117,11 @@ code { font-family: "Cascadia Mono", Consolas, monospace; font-size: 12.5px; ove
 .command { background: var(--bg); border-radius: 6px; padding: 8px 10px; }
 
 #manage-keys { margin: 0 12px 12px; }
-#update { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12.5px; }
-#update span { flex: 1; word-break: keep-all; }
+#update { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 8px 12px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12.5px; }
+#update .current { margin-right: auto; }
+#update .latest { color: var(--text); font-weight: 600; }
+#update p { flex-basis: 100%; margin: 0; word-break: keep-all; }
 #update button { padding: 2px 9px; }
-#update.available { color: var(--text); }
 #update.available button { background: var(--accent); border-color: var(--accent); color: #1b1108; font-weight: 600; }
 select { font: inherit; color: inherit; width: 100%; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; }
 progress { width: 100%; accent-color: var(--accent); }
