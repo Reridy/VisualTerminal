@@ -68,6 +68,51 @@ export interface ServerStatus {
   processes: Process[] | null;
 }
 
+export interface Package {
+  name: string;
+  version: string;
+  size: number;
+  summary: string;
+  /** 직접 설치한 것. 부품이나 처음부터 들어 있던 것이 아니다. */
+  chosen: boolean;
+}
+
+export interface Packages {
+  root: boolean;
+  installed: Package[];
+  /** 패키지 사이의 관계가 깨져 있으면 null */
+  updates: { name: string; old: string; new: string; security: boolean; blocked: boolean }[] | null;
+  checked: number | null;
+  listed: boolean;
+  reboot: boolean;
+  broken: string[];
+}
+
+export type PackageAction = "refresh" | "install" | "remove" | "upgrade";
+
+export interface PackagePlan {
+  command: string;
+  hash: string;
+  changes: { name: string; old: string | null; new: string }[];
+  removes: string[];
+  download: string | null;
+  space: string | null;
+  /** 지우면 안 되는 것과 그 이유 */
+  guarded: [string, string][];
+}
+
+export interface PackageJob {
+  id: string;
+  action: PackageAction;
+  started: number;
+  names: string[];
+  running: boolean;
+  problem: string | null;
+  phase: "prepare" | "download" | "apply";
+  percent: number | null;
+  log: string;
+}
+
 export interface RemoteDocument {
   path: string;
   text: string;
@@ -153,6 +198,16 @@ export const api = {
   /** 끝났으면 true, 아직 실행 중이면 false */
   killProcess: (sessionId: string, { pid, start }: Process, signal: "TERM" | "KILL") =>
     invoke<boolean>("kill_process", { sessionId, pid, start, signal }),
+  listPackages: (sessionId: string) => invoke<Packages>("list_packages", { sessionId }),
+  searchPackages: (sessionId: string, query: string) =>
+    invoke<[{ name: string; summary: string }[], boolean]>("search_packages", { sessionId, query }),
+  /** 실제로 바꾸지 않고 무엇이 바뀌는지만 구한다. */
+  planPackages: (sessionId: string, action: PackageAction, names: string[]) =>
+    invoke<PackagePlan>("plan_packages", { sessionId, action, names }),
+  /** 서버에 맡기고 바로 돌아온다. 진행 상황은 packageJob으로 읽는다. */
+  startPackages: (sessionId: string, action: PackageAction, names: string[], hash: string) =>
+    invoke<void>("start_packages", { sessionId, action, names, hash }),
+  packageJob: (sessionId: string) => invoke<PackageJob | null>("package_job", { sessionId }),
   write: (sessionId: string, data: string) => invoke<void>("write", { sessionId, data }),
   resize: (sessionId: string, cols: number, rows: number) =>
     invoke<void>("resize", { sessionId, cols, rows }),

@@ -65,7 +65,7 @@ export class ScreenPane {
   private installGuide() {
     return el("li", {},
       el("strong", {}, "이 서버에는 screen이 없습니다"),
-      el("span", {}, "아래 명령으로 설치하세요. 관리자 비밀번호가 필요해서 앱이 대신 설치하지 않습니다."),
+      el("span", {}, "위의 '앱' 화면에서 screen을 찾아 설치하거나, 아래 명령으로 설치하세요."),
       el("code", { className: "command" }, INSTALL),
       el("div", { className: "row buttons" }, button("터미널에 입력하기", () => this.typeInTerminal(INSTALL))),
       el("small", {}, "입력된 명령을 확인하고 터미널에서 Enter를 누르세요. 설치가 끝나면 '새로 고침'을 누르세요."),

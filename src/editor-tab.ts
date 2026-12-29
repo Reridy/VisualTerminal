@@ -6,6 +6,7 @@ import { Compartment, EditorState, type Text } from "@codemirror/state";
 import { oneDark } from "@codemirror/theme-one-dark";
 import { EditorView, keymap } from "@codemirror/view";
 import { basicSetup } from "codemirror";
+import { sudoField } from "./admin";
 import { api, toAppError, type AppError, type RemoteDocument } from "./api";
 import { DocumentTab, OVERWRITE, clock } from "./document-tab";
 import { button, confirmDanger, el, notify, showDialog } from "./dom";
@@ -186,24 +187,16 @@ export class EditorTab extends DocumentTab {
     ]);
   }
 
-  /** sudo 비밀번호를 아직 확인하지 않았을 때만 입력 칸을 보여준다. */
+  /** 보여줄 내용이 없고 sudo 비밀번호도 이미 확인했으면 묻지 않는다. */
   private async askAdmin(title: string, confirm: string, notes: Node[]) {
-    const session = this.session();
-    const unlocked = await api.adminUnlocked(session);
-    if (unlocked && !notes.length) return true;
-    const password = el("input", { type: "password", name: "sudo", autocomplete: "off" });
+    const sudo = await sudoField(this.session(), this.host.user);
+    if (!sudo.nodes.length && !notes.length) return true;
     return showDialog<boolean>({
       title,
-      body: [
-        ...notes,
-        ...(unlocked ? [] : [
-          el("label", { className: "field" }, el("span", {}, `${this.host.user}의 sudo 비밀번호`), password),
-          el("small", {}, "저장하지 않고, 접속해 있는 동안 최대 15분만 앱의 메모리에 둡니다. 비밀번호 없이 sudo를 쓰는 서버면 비워 두세요."),
-        ]),
-      ],
+      body: [...notes, ...sudo.nodes],
       confirm,
       submit: async () => {
-        if (!unlocked) await api.unlockAdmin(session, password.value);
+        await sudo.unlock();
         return true;
       },
     });
