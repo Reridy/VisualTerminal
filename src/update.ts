@@ -1,34 +1,41 @@
+import { getVersion } from "@tauri-apps/api/app";
 import { api, toAppError } from "./api";
 import { button, el, showDialog } from "./dom";
 
 const RECHECK_MS = 6 * 60 * 60 * 1000;
 
-/** 켤 때와 6시간마다 새 버전을 확인한다. 설치는 사용자가 눌러야만 시작한다. */
+/**
+ * 지금 버전은 항상 보여주고, 새 버전을 찾으면 업데이트 버튼 옆에 그 번호를 보여준다.
+ * 켤 때와 6시간마다 확인한다. 설치는 사용자가 눌러야만 시작한다.
+ */
 export function startUpdates(root: HTMLElement, hasConnections: () => boolean, unsaved: () => string[]) {
-  const text = el("span");
+  const current = el("span", { className: "current" });
+  const latest = el("span", { className: "latest" });
+  const message = el("p", { hidden: true });
   /** 새 버전을 찾았을 때만 채운다. */
   let install: (() => void) | null = null;
   const action = button("업데이트 확인", () => (install ? install() : void check(true)));
   root.setAttribute("role", "status");
-  root.append(text, action);
+  root.append(current, latest, action, message);
+
+  const say = (text: string) => {
+    message.textContent = text;
+    message.hidden = !text;
+  };
 
   const check = async (manual: boolean) => {
     action.disabled = true;
     try {
-      const { current, supported, available } = await api.checkUpdate();
-      text.textContent = `버전 ${current}`;
+      const { supported, available } = await api.checkUpdate();
       action.hidden = !supported;
       root.classList.toggle("available", !!available);
-      if (available) {
-        text.textContent = `새 버전 ${available.version}`;
-        action.textContent = "업데이트";
-        install = () => void openInstall(available.version, available.notes);
-      } else if (manual) {
-        text.textContent = `버전 ${current} (최신)`;
-      }
+      latest.textContent = available ? `새 버전 v${available.version}` : "";
+      action.textContent = available ? "업데이트" : "업데이트 확인";
+      install = available && (() => void openInstall(available.version, available.notes));
+      say(manual && !available ? "최신 버전입니다." : "");
     } catch (e) {
       // 인터넷이 없을 수 있으니 저절로 확인할 때는 조용히 넘어간다.
-      if (manual) text.textContent = toAppError(e).message;
+      if (manual) say(toAppError(e).message);
     } finally {
       action.disabled = false;
     }
@@ -61,6 +68,8 @@ export function startUpdates(root: HTMLElement, hasConnections: () => boolean, u
     });
   };
 
+  // 인터넷이 없어도 보이도록 새 버전 확인과 따로 읽는다.
+  void getVersion().then((version) => (current.textContent = `v${version}`));
   void check(false);
   setInterval(() => void check(false), RECHECK_MS);
 }

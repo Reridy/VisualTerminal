@@ -674,13 +674,33 @@ try {
         platforms: { "linux-x86_64": { url: `http://127.0.0.1:${UPDATE_PORT}/app`, signature } },
       };
     };
+    const current = `v${JSON.parse(readFileSync("src-tauri/tauri.conf.json", "utf8")).version}`;
+    const shown = (css) => text(`#update ${css}`);
+    // 새 버전이 없을 때: 지금 버전만 보인다.
+    await waitText("#update .current", current);
     await click("업데이트 확인", "#update");
-    await waitText("#update", "(최신)");
+    await waitText("#update p", "최신 버전입니다");
+    assert.deepEqual([await shown(".current"), await shown(".latest")], [current, ""]);
+    await shot("8-version-latest");
+    // 업데이트 서버에 연결할 수 없을 때도 지금 버전은 보인다.
+    updates.closeAllConnections();
+    await new Promise((done) => updates.close(done));
+    await closeApp();
+    await openApp();
+    await waitText("#update .current", current);
+    await click("업데이트 확인", "#update");
+    await waitText("#update p", "연결하지 못했습니다", 20000);
+    assert.equal(await shown(".current"), current);
+    await shot("8-version-offline");
+    await new Promise((done) => updates.listen(UPDATE_PORT, "127.0.0.1", done));
     const attempt = async (signature) => {
       offer(signature);
       await closeApp();
       await openApp();
-      await waitText("#update", "새 버전 9.9.9");
+      // 버튼을 누르기 전에 두 버전이 함께 보인다.
+      await waitText("#update .latest", "새 버전 v9.9.9");
+      assert.equal(await shown(".current"), current);
+      await shot("8-version-new");
       await click("업데이트", "#update");
       await waitText("dialog .notes", "시험용 변경 사항");
       await click("업데이트하고 다시 시작", "dialog");
