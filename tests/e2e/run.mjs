@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
-  chmodSync, chownSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync,
+  chmodSync, chownSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync,
   symlinkSync, writeFileSync,
 } from "node:fs";
 import http from "node:http";
@@ -23,6 +23,8 @@ const DRIVER_PORT = 22423;
 const FAKE_PORT = 22424;
 const WEB_PORT = 22425;
 const UPDATE_PORT = 22426; // build.mjs가 시험용 앱에 넣는 주소와 같아야 한다
+
+const GITHUB_PORT = 22427; // build.mjs가 시험용 앱에 넣는 주소와 같아야 한다
 
 assert.equal(process.getuid(), 0, "root 권한으로 실행해야 합니다");
 assert.ok(existsSync(APP), "먼저 앱을 빌드하세요: npm run e2e:build");
@@ -196,7 +198,7 @@ const waitTransfer = async (part, timeout = 30000) => {
 
 // ---------- 시험 ----------
 const results = [];
-// E2E_ONLY=편집 처럼 주면 이름이 맞는 시험만 한다. 앞선 시험에 기대지 않는 묶음(탐색, 화면, 편집, 시스템, 앱)에만 쓸 수 있다.
+// E2E_ONLY=편집 처럼 주면 이름이 맞는 시험만 한다. 앞선 시험에 기대지 않는 묶음(탐색, 화면, 편집, 시스템, 앱, 동기화)에만 쓸 수 있다.
 const only = process.env.E2E_ONLY;
 async function test(name, fn) {
   if (only && !name.match(only)) return;
@@ -240,6 +242,50 @@ const updates = http.createServer((req, res) => {
   if (!release) return res.writeHead(204).end();
   res.end(JSON.stringify(release));
 });
+
+/** 가짜 GitHub. 로그인, 저장소 목록, 파일 하나만 흉내 낸다. */
+const hub = {
+  online: true, allowed: false, repos: [{ full_name: "me/list", private: true }], file: null, pushes: 0, serial: 0,
+  refresh: null, access: null, beforePut: null, refusePut: false, log: [],
+};
+const github = http.createServer(async (req, res) => {
+  let body = "";
+  for await (const chunk of req) body += chunk;
+  if (!hub.online) return res.destroy();
+  const send = (status, value) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(value));
+  const url = req.url.split("?")[0];
+  hub.log.push(`${req.method} ${url} ${body}`);
+  if (url === "/login/device/code") {
+    return send(200, { device_code: "dev", user_code: "ABCD-1234", expires_in: 60, interval: 1, verification_uri: "http://evil.test" });
+  }
+  if (url === "/login/oauth/access_token") {
+    const form = new URLSearchParams(body);
+    assert.equal(form.get("client_id"), "test-client");
+    assert.equal(form.get("client_secret"), null);
+    const refreshing = form.get("grant_type") === "refresh_token";
+    if (!refreshing && !hub.allowed) return send(200, { error: "authorization_pending" });
+    if (refreshing && form.get("refresh_token") !== hub.refresh) return send(200, { error: "bad_refresh_token" });
+    hub.serial += 1;
+    hub.refresh = `refresh-${hub.serial}`;
+    hub.access = `access-${hub.serial}`;
+    return send(200, { access_token: hub.access, expires_in: 28800, refresh_token: hub.refresh });
+  }
+  if (req.headers.authorization !== `Bearer ${hub.access}`) return send(401, {});
+  if (url === "/api/user") return send(200, { login: "me" });
+  if (url === "/api/user/installations") return send(200, { installations: [{ id: 7 }] });
+  if (url === "/api/user/installations/7/repositories") return send(200, { repositories: hub.repos });
+  if (url !== "/api/repos/me/list/contents/visualterminal-sync.json") return send(404, {});
+  if (req.method === "GET") return hub.file ? send(200, hub.file) : send(404, {});
+  const { content, sha } = JSON.parse(body);
+  const race = hub.beforePut;
+  hub.beforePut = null;
+  race?.();
+  if (hub.refusePut) return send(403, {});
+  if (hub.file && sha !== hub.file.sha) return send(sha ? 409 : 422, {});
+  hub.pushes += 1;
+  hub.file = { sha: `sha-${hub.pushes}-${Math.random()}`, content: content.replace(/(.{60})/g, "$1\n") };
+  send(200, {});
+});
 try {
   try { run("userdel", ["-rf", USER], { stdio: "ignore" }); } catch {}
   rmSync(`/run/screen/S-${USER}`, { recursive: true, force: true });
@@ -259,6 +305,7 @@ try {
   fake.listen(FAKE_PORT, "127.0.0.1");
   web.listen(WEB_PORT, "127.0.0.1");
   updates.listen(UPDATE_PORT, "127.0.0.1");
+  github.listen(GITHUB_PORT, "127.0.0.1");
 
   // 앱이 쓰는 '내 PC'의 홈과 다운로드 폴더
   const pc = join(tmp, "pc");
@@ -683,7 +730,9 @@ try {
     assert.deepEqual([await shown(".current"), await shown(".latest")], [current, ""]);
     await shot("8-version-latest");
     // 업데이트 서버에 연결할 수 없을 때도 지금 버전은 보인다.
-    updates.closeAllConnections();
+    github.closeAllConnections();
+  github.close();
+  updates.closeAllConnections();
     await new Promise((done) => updates.close(done));
     await closeApp();
     await openApp();
@@ -2112,6 +2161,299 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
     await shot("2-connected");
     await closeTab(true);
   });
+
+  // ---------- 다른 PC와 맞추기 ----------
+  // 앱의 데이터 폴더를 바꿔 끼워 PC 두 대를 흉내 낸다. 비밀번호 저장소(커널 키링)는 두 PC가 함께 쓰게 되므로,
+  // 처음 한 번은 로그아웃해서 새 PC처럼 만들고 그 뒤로는 로그인된 채로 오간다.
+  const data = join(tmp, "data");
+  const SYNC_PASS = "충분히 긴 동기화 암호";
+  let pc_ = null;
+  async function usePc(name) {
+    await closeApp().catch(() => {});
+    if (pc_ && existsSync(data)) renameSync(data, `${data}-${pc_}`);
+    if (existsSync(`${data}-${name}`)) renameSync(`${data}-${name}`, data);
+    pc_ = name;
+    await openApp();
+  }
+  const local = (file) => JSON.parse(readFileSync(join(data, "io.github.reridy.visualterminal", file), "utf8"));
+  const names = () => js("return [...document.querySelectorAll('#hosts strong')].map(e => e.textContent).sort().join()");
+  const waitNames = (list, timeout) => until(`서버 목록 ${list}`, async () => (await names()) === list, timeout).catch(async (e) => {
+    throw new Error(`${e.message}\n지금: ${await names()} / ${await text("#sync")}`);
+  });
+  const synced = () => until("맞추기 끝남", async () => (await text("#sync")).includes("지금 동기화") && !(await js("return document.querySelector('#sync button').disabled")));
+  /** 하는 일이 끝나고 GitHub에 올라갈 때까지 기다린다. */
+  async function pushed(work) {
+    const before = hub.pushes;
+    await work();
+    await until("GitHub에 올라감", () => hub.pushes > before);
+    await synced();
+  }
+  async function rename(from, to) {
+    await hostButton(from, "수정");
+    await type("dialog [name=name]", to);
+    await click("저장", "dialog");
+  }
+  async function githubLogin() {
+    hub.allowed = false;
+    await click("GitHub로 로그인", "#sync");
+    await waitText("dialog .login-code", "ABCD-1234");
+    await click("GitHub 페이지 열기", "dialog");
+    await until("브라우저", () => readFileSync(join(tmp, "opened"), "utf8").includes(`http://127.0.0.1:${GITHUB_PORT}/login/device`));
+    assert.ok(!readFileSync(join(tmp, "opened"), "utf8").includes("evil"), "GitHub가 준 주소를 열면 안 된다");
+  }
+  const waitDialogGone = () => until("창 닫힘", () => js("return !document.querySelector('dialog')"));
+
+  await test("동기화 1·3: 코드로 로그인하고, 암호를 정해 암호화한 목록만 올린다", async () => {
+    if (existsSync(data)) { await closeApp(); renameSync(data, `${data}-before`); await openApp(); }
+    pc_ = "a";
+    await addHost({ name: "가-서버" });
+    await addHost({ name: "나-서버", address: "nas.example.test", key: userKeys.plain });
+    await githubLogin();
+    await shot("14-login");
+    // 취소하면 로그인되지 않는다.
+    await click("닫기", "dialog");
+    hub.allowed = true;
+    await sleep(1500);
+    assert.ok((await text("#sync")).includes("GitHub로 로그인"));
+    await githubLogin();
+    hub.repos = [{ full_name: "me/list", private: false }];
+    hub.allowed = true;
+    await waitText("#sync", "공개되어 있어");
+    hub.repos = [{ full_name: "me/list", private: true }, { full_name: "me/other", private: true }];
+    await click("암호 입력", "#sync");
+    await waitText("#sync", "저장소 2개에 설치");
+    assert.equal(hub.file, null);
+    hub.repos.pop();
+    await click("암호 입력", "#sync");
+    await waitText("dialog", "me/list 저장소에 올립니다");
+    await type("dialog [name=passphrase]", "짧은 암호");
+    await type("dialog [name=again]", "짧은 암호");
+    await click("정하고 올리기", "dialog");
+    await waitText("dialog .error", "12자 이상");
+    await type("dialog [name=passphrase]", SYNC_PASS);
+    await click("정하고 올리기", "dialog");
+    await waitText("dialog .error", "서로 다릅니다");
+    await type("dialog [name=again]", SYNC_PASS);
+    await shot("14-passphrase");
+    await click("정하고 올리기", "dialog");
+    await waitDialogGone();
+    await synced();
+    const raw = Buffer.from(hub.file.content, "base64").toString();
+    for (const secret of ["가-서버", "nas.example.test", "127.0.0.1", USER, SYNC_PASS, userKeys.plain]) {
+      assert.ok(!raw.includes(secret) && !hub.log.join().includes(secret), `${secret}이 보인다`);
+    }
+    assert.ok(!hub.log.join().includes(Buffer.from("nas.example.test").toString("base64").slice(0, 16)));
+    const state = readFileSync(join(data, "io.github.reridy.visualterminal/sync.json"), "utf8");
+    assert.ok(!/access-|refresh-/.test(state) && !state.includes(SYNC_PASS), "토큰과 암호는 파일에 없어야 한다");
+  });
+
+  await test("동기화 9: 로그아웃하면 로그인 정보와 키만 지우고 목록은 남긴다", async () => {
+    // 뒤에서 PC a로 돌아올 수 있게 맞춘 기록을 남겨 둔다.
+    await closeApp();
+    run("cp", ["-a", data, `${data}-copy`]);
+    await openApp();
+    await synced();
+    await click("동기화 설정", "#sync");
+    await click("로그아웃", ".menu");
+    await click("로그아웃", "dialog");
+    await waitText("#sync", "GitHub로 로그인");
+    assert.equal(await names(), "가-서버,나-서버");
+    assert.ok(!existsSync(join(data, "io.github.reridy.visualterminal/sync.json")));
+    await closeApp();
+    await openApp();
+    await waitText("#sync", "GitHub로 로그인");
+    await closeApp();
+    rmSync(data, { recursive: true });
+    renameSync(`${data}-copy`, data);
+  });
+
+  await test("동기화 1·2·8: 새 PC에서 암호를 넣으면 목록이 나타나고, 키 방식 서버는 이 PC의 키를 고르면 접속된다", async () => {
+    await usePc("b");
+    // 두 PC에 이미 따로 등록해 둔 같은 서버는 하나가 된다.
+    await addHost({ name: "가-서버" });
+    await githubLogin();
+    hub.allowed = true;
+    await waitText("dialog", "동기화 암호 입력");
+    await type("dialog [name=passphrase]", "충분히 길지만 틀린 암호");
+    await click("목록 불러오기", "dialog");
+    await waitText("dialog .error", "암호가 맞지 않습니다");
+    await type("dialog [name=passphrase]", SYNC_PASS);
+    await click("목록 불러오기", "dialog");
+    await waitNames("가-서버,나-서버");
+    await synced();
+    await waitText("#hosts", "이 PC의 키를 골라 주세요");
+    await shot("14-new-pc");
+    assert.ok(!JSON.stringify(local("hosts.json")).includes(userKeys.plain), "키 파일의 위치는 옮기지 않는다");
+    await hostButton("나-서버", "접속");
+    await waitText("dialog", "서버 수정");
+    await type("dialog [name=address]", "127.0.0.1");
+    await type("dialog [name=keyPath]", userKeys.plain);
+    await pushed(() => click("저장", "dialog"));
+    assert.ok(!(await text("#hosts")).includes("골라 주세요"));
+  });
+
+  await test("동기화 지문: 다른 PC에서 확인한 지문은 믿지 않고 비교만 하며, 다르면 막는다", async () => {
+    const key = fingerprint(hostKeys[1]);
+    await startSshd(hostKeys[1]);
+    await hostButton("나-서버", "접속");
+    await waitText("dialog dl", key);
+    assert.ok(!(await text("dialog")).includes("다른 PC에서 확인한"));
+    await pushed(() => click("지문 저장하고 접속", "dialog"));
+    await waitScreen("$");
+    // 즐겨찾기도 옮긴다.
+    await until("파일 목록", () => js("return !!document.querySelector(arguments[0] + ' tbody tr')", files));
+    await pushed(() => js("[...document.querySelectorAll(arguments[0] + ' button')].find(b => b.textContent === '☆').click()", files));
+    await closeTab(true);
+
+    await usePc("a");
+    await synced();
+    assert.equal(Object.values(local("favorites.json")).flat().join(), home);
+    assert.ok(!existsSync(join(data, "io.github.reridy.visualterminal/known_hosts.json")), "저절로 믿으면 안 된다");
+    await hostButton("나-서버", "접속");
+    await waitText("dialog", "다른 PC에서 확인한 지문과 같습니다");
+    await shot("14-same-fingerprint");
+    await click("취소", "dialog");
+    await closeTab(false);
+    await startSshd(hostKeys[0]);
+    await hostButton("나-서버", "접속");
+    await waitText(".panel:not([hidden]) .banner", "다른 PC에서 확인한 것과 달라서 접속을 막았습니다");
+    await click("지문 확인");
+    await waitText("dialog dl", key);
+    await waitText("dialog dl", fingerprint(hostKeys[0]));
+    await shot("14-other-fingerprint");
+    await click("취소", "dialog");
+    await closeTab(false);
+    await startSshd(hostKeys[1]);
+  });
+
+  await test("동기화 5: 다른 서버를 고치면 합치고, 같은 서버를 고치면 묻는다", async () => {
+    hub.online = false;
+    await rename("가-서버", "가-A");
+    await waitText("#sync", "연결하지 못했습니다");
+    assert.equal(await names(), "가-A,나-서버", "인터넷이 없어도 고칠 수 있다");
+    await usePc("b");
+    hub.online = true;
+    await click("지금 동기화", "#sync");
+    await synced();
+    await pushed(() => rename("나-서버", "나-B"));
+    await usePc("a");
+    await waitNames("가-A,나-B");
+    await synced();
+
+    hub.online = false;
+    await rename("가-A", "가-A2");
+    await waitText("#sync", "연결하지 못했습니다");
+    await usePc("b");
+    hub.online = true;
+    await click("지금 동기화", "#sync");
+    await waitNames("가-A,나-B");
+    await synced();
+    await pushed(() => rename("가-A", "가-B2"));
+    await usePc("a");
+    await waitText("#sync", "다르게 고친 서버가 1개");
+    assert.equal(await names(), "가-A2,나-B", "고르기 전에는 바꾸지 않는다");
+    await click("골라 주세요", "#sync");
+    await waitText("dialog .conflict", "가-B2");
+    await shot("14-conflict");
+    await click("이대로 맞추기", "dialog");
+    assert.ok(await js("return !!document.querySelector('dialog')"), "고르지 않으면 진행하지 않는다");
+    await js("document.querySelector('dialog input[value=mine]').click()");
+    // 올리는 순간 다른 PC가 먼저 올려도 다시 비교해서 맞춘다.
+    hub.beforePut = () => { hub.file = { ...hub.file, sha: "raced" }; };
+    await pushed(() => click("이대로 맞추기", "dialog"));
+    await usePc("b");
+    await waitNames("가-A2,나-B");
+  });
+
+  await test("동기화 6·7: 지운 서버와 바뀐 주소가 저장된 비밀번호를 지우고, 목록 파일이 없으면 지우지 않는다", async () => {
+    await synced();
+    const id = local("hosts.json").find((h) => h.name === "가-A2").id;
+    const hasSecret = () => js("return window.__TAURI_INTERNALS__.invoke('has_saved_secret', { id: arguments[0] })", id);
+    const savePassword = async () => {
+      await hostButton("가-A2", "접속");
+      await waitText("dialog", "비밀번호");
+      await type("dialog [name=secret]", PASSWORD);
+      await js("document.querySelector('dialog [name=remember]').click()");
+      await click("접속", "dialog");
+      await waitScreen("$");
+      await until("비밀번호 저장", hasSecret);
+      await closeTab(true);
+    };
+    // 주소를 바꾼 목록을 만들어 두고, 옛 목록을 가진 PC에서 비밀번호를 저장한다.
+    await usePc("a");
+    await synced();
+    await hostButton("가-A2", "수정");
+    await type("dialog [name=address]", "localhost");
+    await pushed(() => click("저장", "dialog"));
+    hub.online = false;
+    await usePc("b");
+    await savePassword();
+    hub.online = true;
+    await click("지금 동기화", "#sync");
+    await waitText("#sync", "저장된 비밀번호를 지운 서버: 가-A2");
+    assert.equal(await hasSecret(), false);
+    await waitText("#hosts", "localhost");
+    await shot("14-forgotten");
+    await click("알림 닫기", "#sync");
+
+    const kept = hub.file;
+    hub.file = null;
+    await click("지금 동기화", "#sync");
+    await waitText("#sync", "목록 파일이 없습니다");
+    hub.file = { ...kept, content: Buffer.from("망가짐").toString("base64") };
+    await click("지금 동기화", "#sync");
+    await waitText("#sync", "손상됐습니다");
+    assert.equal(await names(), "가-A2,나-B");
+    hub.file = kept;
+
+    await usePc("a");
+    await synced();
+    hub.refusePut = true;
+    await hostButton("가-A2", "삭제");
+    await click("삭제", "dialog");
+    await waitText("#sync", "HTTP 403");
+    hub.refusePut = false;
+    await pushed(() => click("지금 동기화", "#sync"));
+    await usePc("b");
+    await waitText("#sync", "여기서도 지운 서버: 가-A2");
+    assert.equal(await names(), "나-B");
+    await shot("14-removed");
+  });
+
+  await test("동기화 암호: 새로 정하면 다른 PC는 새 암호를 물어보고, 로그인이 풀리면 다시 로그인하게 한다", async () => {
+    await synced();
+    await click("동기화 설정", "#sync");
+    await click("암호 새로 정하기", ".menu");
+    await type("dialog [name=passphrase]", `${SYNC_PASS} 2`);
+    await type("dialog [name=again]", `${SYNC_PASS} 2`);
+    await pushed(() => click("정하고 올리기", "dialog"));
+    // 두 PC가 키링을 함께 쓰므로, 옛 키를 가진 PC 대신 파일을 바꿔 다른 PC가 암호를 바꾼 것을 흉내 낸다.
+    const mine = hub.file;
+    const other = JSON.parse(Buffer.from(mine.content, "base64"));
+    hub.file = { ...mine, content: Buffer.from(JSON.stringify({ ...other, salt: Buffer.alloc(16, 1).toString("base64") })).toString("base64") };
+    await click("지금 동기화", "#sync");
+    await waitText("#sync", "다른 PC에서 동기화 암호를 바꿨습니다");
+    await waitText("#sync", "암호 입력");
+    assert.equal(await names(), "나-B");
+    hub.file = mine;
+    await click("암호 입력", "#sync");
+    await type("dialog [name=passphrase]", `${SYNC_PASS} 2`);
+    await click("목록 불러오기", "dialog");
+    await waitDialogGone();
+    await synced();
+
+    hub.refresh = hub.access = "취소됨";
+    await click("지금 동기화", "#sync");
+    await waitText("#sync", "로그인이 풀렸습니다");
+    hub.allowed = true;
+    await click("다시 로그인", "#sync");
+    await synced();
+    assert.equal(await names(), "나-B");
+    await click("동기화 설정", "#sync");
+    await click("로그아웃", ".menu");
+    await click("로그아웃", "dialog");
+    await waitText("#sync", "GitHub로 로그인");
+  });
 } finally {
   for (const child of children) child.kill("SIGKILL");
   await closeApp().catch(() => {});
@@ -2119,6 +2461,8 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
   sshd?.kill("SIGKILL");
   fake.close();
   web.close();
+  github.closeAllConnections();
+  github.close();
   updates.closeAllConnections();
   updates.close();
   try { run("pkill", ["-KILL", "-u", USER]); } catch {}

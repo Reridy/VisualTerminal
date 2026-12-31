@@ -68,6 +68,9 @@ impl Credential {
             AuthKind::Password => secret
                 .map(|s| Self::Password(Zeroizing::new(s.to_owned())))
                 .ok_or_else(|| AppError::new("password_required", "비밀번호를 입력해 주세요.")),
+            AuthKind::Key if host.key_path.is_empty() => {
+                Err(AppError::new("key_missing", "이 PC에서 쓸 SSH 키를 아직 고르지 않았습니다. 서버를 수정해 키를 골라 주세요."))
+            }
             AuthKind::Key => Self::key(&read_key_file(&host.key_path)?, secret),
             AuthKind::Stored => Self::key(&stored.open(&host.key_id)?, secret),
         }
@@ -169,13 +172,20 @@ fn preferred(trusted: Option<&PublicKey>) -> Preferred {
     preferred
 }
 
-pub async fn connect(host: &Host, known: Option<&str>, credential: Credential) -> Result<Handle> {
+/// peer는 다른 PC에서 확인한 지문이다. 같아도 저절로 믿지 않고, 다르면 접속을 막는다.
+pub async fn connect(
+    host: &Host,
+    known: Option<&str>,
+    peer: Option<&str>,
+    credential: Credential,
+) -> Result<Handle> {
     let trusted = known
         .map(PublicKey::from_openssh)
         .transpose()
         .map_err(|e| AppError::storage("저장된 서버 지문이 손상되었습니다.", e))?;
     let mut config = client::Config::default();
-    config.preferred = preferred(trusted.as_ref());
+    let peer = peer.filter(|_| trusted.is_none()).and_then(|k| PublicKey::from_openssh(k).ok());
+    config.preferred = preferred(trusted.as_ref().or(peer.as_ref()));
     config.keepalive_interval = Some(Duration::from_secs(15));
     config.keepalive_max = 3;
     let config = Arc::new(config);
@@ -197,7 +207,7 @@ pub async fn connect(host: &Host, known: Option<&str>, credential: Credential) -
         Ok(handle) => handle,
         Err(e) => {
             return Err(match rejected.lock().unwrap().take() {
-                Some(key) => host_key_error(key, previous)?,
+                Some(key) => host_key_error(key, previous, peer)?,
                 None => AppError::new(
                     "handshake",
                     format!("SSH 연결을 시작하지 못했습니다. 이 포트가 SSH 서버인지 확인해 주세요. ({e})"),
@@ -210,8 +220,12 @@ pub async fn connect(host: &Host, known: Option<&str>, credential: Credential) -
     Ok(handle)
 }
 
-fn host_key_error(key: PublicKey, previous: Option<String>) -> Result<AppError> {
+fn host_key_error(key: PublicKey, previous: Option<String>, peer: Option<PublicKey>) -> Result<AppError> {
     let was_known = previous.is_some();
+    let peer_matches = peer.as_ref().map(|p| p.key_data() == key.key_data());
+    let previous = previous.or_else(|| {
+        peer.filter(|_| peer_matches == Some(false)).map(|p| p.fingerprint(HashAlg::Sha256).to_string())
+    });
     let info = HostKeyInfo {
         algorithm: key.algorithm().to_string(),
         fingerprint: key.fingerprint(HashAlg::Sha256).to_string(),
@@ -219,11 +233,17 @@ fn host_key_error(key: PublicKey, previous: Option<String>) -> Result<AppError> 
             .to_openssh()
             .map_err(|e| AppError::new("handshake", format!("서버 키를 읽지 못했습니다. ({e})")))?,
         previous,
+        peer: peer_matches,
     };
     let (code, message) = if was_known {
         (
             "host_key_changed",
             "서버의 지문이 저장된 것과 달라서 접속을 막았습니다. 서버를 다시 설치했거나, 누군가 중간에서 서버인 척하고 있을 수 있습니다.",
+        )
+    } else if peer_matches == Some(false) {
+        (
+            "host_key_changed",
+            "서버의 지문이 다른 PC에서 확인한 것과 달라서 접속을 막았습니다. 서버를 다시 설치했거나, 누군가 중간에서 서버인 척하고 있을 수 있습니다.",
         )
     } else {
         ("host_key_unknown", "처음 접속하는 서버입니다.")
