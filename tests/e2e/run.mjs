@@ -2206,6 +2206,10 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
   await test("동기화 1·3: 코드로 로그인하고, 암호를 정해 암호화한 목록만 올린다", async () => {
     if (existsSync(data)) { await closeApp(); renameSync(data, `${data}-before`); await openApp(); }
     pc_ = "a";
+    // 도중에 멈춘 지난 시험이 키링에 남긴 로그인 정보를 지운다.
+    await js("return window.__TAURI_INTERNALS__.invoke('sync_logout')");
+    await closeApp();
+    await openApp();
     await addHost({ name: "가-서버" });
     await addHost({ name: "나-서버", address: "nas.example.test", key: userKeys.plain });
     await githubLogin();

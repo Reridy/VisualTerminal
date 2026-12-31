@@ -31,7 +31,7 @@ const fn or(value: Option<&'static str>, default: &'static str) -> &'static str 
 }
 
 /// GitHub App의 Client ID. 비밀이 아니다. 비어 있으면 동기화 기능을 보여주지 않는다.
-const CLIENT_ID: &str = or(option_env!("VT_GITHUB_CLIENT_ID"), "");
+const CLIENT_ID: &str = or(option_env!("VT_GITHUB_CLIENT_ID"), "Iv23liNQtxxBUTGTsLhs");
 // 아래 두 주소는 시험용 앱을 빌드할 때만(tests/e2e/build.mjs) 바꾼다.
 const WEB: &str = or(option_env!("VT_GITHUB_WEB"), "https://github.com");
 const API: &str = or(option_env!("VT_GITHUB_API"), "https://api.github.com");
