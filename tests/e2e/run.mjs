@@ -730,9 +730,7 @@ try {
     assert.deepEqual([await shown(".current"), await shown(".latest")], [current, ""]);
     await shot("8-version-latest");
     // 업데이트 서버에 연결할 수 없을 때도 지금 버전은 보인다.
-    github.closeAllConnections();
-  github.close();
-  updates.closeAllConnections();
+    updates.closeAllConnections();
     await new Promise((done) => updates.close(done));
     await closeApp();
     await openApp();
