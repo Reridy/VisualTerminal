@@ -117,6 +117,15 @@ code { font-family: "Cascadia Mono", Consolas, monospace; font-size: 12.5px; ove
 .command { background: var(--bg); border-radius: 6px; padding: 8px 10px; }
 
 #manage-keys { margin: 0 12px 12px; }
+#sync { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 8px 12px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12.5px; }
+#sync .account { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#sync p { flex-basis: 100%; margin: 0; word-break: keep-all; overflow-wrap: anywhere; }
+#sync button { padding: 2px 9px; }
+#sync .attention { border-color: var(--accent); }
+.host-main .needs-key { color: var(--accent); }
+.good { color: var(--ok); }
+.login-code { font-size: 26px; letter-spacing: 3px; text-align: center; padding: 12px; }
+dialog .conflict { display: grid; gap: 6px; padding: 10px; background: var(--raised); border-radius: 8px; }
 #update { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 8px 12px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12.5px; }
 #update .current { margin-right: auto; }
 #update .latest { color: var(--text); font-weight: 600; }

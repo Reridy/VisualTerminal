@@ -11,6 +11,13 @@ Ubuntu/Debian 서버에 SSH로 접속하고, 화면으로 편하게 다루기 �
 
 터미널 복사는 `Ctrl+Shift+C`, 붙여넣기는 `Ctrl+Shift+V`.
 
+## 여러 PC에서 같은 서버 목록 쓰기
+1. GitHub에 목록만 둘 **비공개** 저장소를 만든다.
+2. GitHub App을 그 저장소 하나에만 설치한다. 앱에 필요한 권한은 Contents 읽기·쓰기뿐이고, **Enable Device Flow**를 켜야 한다.
+3. 앱 왼쪽 아래의 **GitHub로 로그인**을 누르고 동기화 암호를 정한다. 다른 PC에서는 같은 암호를 입력한다.
+
+GitHub App의 Client ID는 `src-tauri/src/github.rs`에 있다. 비밀이 아니다. Client secret과 개인 키는 쓰지 않는다.
+
 ## 개발
 Node.js 22 이상, Rust, [Tauri 필수 구성 요소](https://v2.tauri.app/start/prerequisites/)가 필요하다.
 

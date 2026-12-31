@@ -356,7 +356,7 @@ export class TerminalTab implements Tab {
   }
 
   private fingerprint(error: AppError) {
-    const { algorithm, fingerprint, previous } = error.hostKey!;
+    const { algorithm, fingerprint, previous, peer } = error.hostKey!;
     return el(
       "dl",
       {},
@@ -364,17 +364,19 @@ export class TerminalTab implements Tab {
       el("dd", {}, `${this.host.address}:${this.host.port}`),
       el("dt", {}, "키 종류"),
       el("dd", {}, algorithm),
-      ...(previous ? [el("dt", {}, "저장된 지문"), el("dd", {}, el("code", {}, previous))] : []),
+      ...(previous ? [el("dt", {}, peer === false ? "다른 PC에서 확인한 지문" : "저장된 지문"), el("dd", {}, el("code", {}, previous))] : []),
       el("dt", {}, previous ? "지금 서버의 지문" : "지문"),
       el("dd", {}, el("code", {}, fingerprint)),
     );
   }
 
   private async confirmHostKey(error: AppError) {
+    const same = error.hostKey!.peer === true;
     return showDialog<boolean>({
-      title: "처음 접속하는 서버입니다",
+      title: same ? "이 PC에서 처음 접속하는 서버입니다" : "처음 접속하는 서버입니다",
       body: [
         this.fingerprint(error),
+        ...(same ? [el("p", { className: "good" }, "다른 PC에서 확인한 지문과 같습니다.")] : []),
         el("p", {}, "이 지문은 서버의 신분증입니다. 확인하면 저장해 두고, 다음에 지문이 달라지면 접속을 막습니다."),
         el("p", {}, "서버를 직접 볼 수 있다면 서버에서 아래 명령을 실행해 같은 지문이 있는지 비교하세요."),
         el("code", { className: "command" }, "for f in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -lf $f; done"),

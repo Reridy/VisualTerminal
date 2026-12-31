@@ -7,6 +7,7 @@ mod document;
 mod error;
 mod external;
 mod files;
+mod github;
 mod keys;
 mod monitor;
 mod ops;
@@ -17,6 +18,7 @@ mod secrets;
 mod session;
 mod ssh;
 mod store;
+mod sync;
 mod trash;
 mod update;
 
@@ -40,6 +42,7 @@ use document::{Document, Encoding, LineEnd};
 use error::{AppError, Result};
 use external::Externals;
 use files::{Control, Direction, Listing, Outcome, Progress};
+use github::Sync;
 use keys::{KeyInfo, Keys};
 use session::{Closed, Sessions};
 use store::{AuthKind, Host, Store};
@@ -127,10 +130,11 @@ async fn connect(
     let command = screen.as_deref().map(screen::attach_command).transpose()?;
     let host = store.host(&id)?;
     let known = store.known_key(&host.address, host.port)?;
+    let peer = store.peer_key(&host.address, host.port)?;
     // 저장소를 못 읽으면 저장된 비밀번호가 없는 것으로 보고 직접 입력받는다.
     let secret = secret.map(Zeroizing::new).or_else(|| secrets::get(&id).ok().flatten());
     let credential = ssh::Credential::prepare(&host, secret.as_ref().map(|s| s.as_str()), &keys)?;
-    let handle = ssh::connect(&host, known.as_deref(), credential).await?;
+    let handle = ssh::connect(&host, known.as_deref(), peer.as_deref(), credential).await?;
     let session_id = sessions.open(handle, command, size, on_data, on_closed).await?;
     let warning = match secret {
         Some(secret) if remember => secrets::set(&id, &secret).err().map(|e| e.message),
@@ -652,6 +656,61 @@ async fn erase_trash(sessions: State<'_, Sessions>, session_id: String, ids: Vec
 }
 
 #[tauri::command]
+fn sync_status(sync: State<Sync>, store: State<Store>) -> Result<github::Status> {
+    sync.status(&store)
+}
+
+#[tauri::command]
+async fn sync_login_start(sync: State<'_, Sync>) -> Result<String> {
+    sync.start_login().await
+}
+
+#[tauri::command]
+fn sync_login_page() -> Result<()> {
+    Sync::open_login_page()
+}
+
+/// 사용자가 GitHub 페이지에서 허용할 때까지 기다린다.
+#[tauri::command]
+async fn sync_login_finish(sync: State<'_, Sync>, store: State<'_, Store>) -> Result<()> {
+    sync.finish_login(&store).await
+}
+
+#[tauri::command]
+fn sync_login_cancel(sync: State<Sync>) {
+    sync.cancel_login();
+}
+
+#[tauri::command]
+async fn sync_prepare(sync: State<'_, Sync>) -> Result<github::Prepared> {
+    sync.prepare().await
+}
+
+#[tauri::command]
+async fn sync_create(sync: State<'_, Sync>, store: State<'_, Store>, passphrase: String, replace: bool) -> Result<()> {
+    sync.create(&store, Zeroizing::new(passphrase), replace).await
+}
+
+#[tauri::command]
+async fn sync_unlock(sync: State<'_, Sync>, passphrase: String) -> Result<()> {
+    sync.unlock(Zeroizing::new(passphrase)).await
+}
+
+#[tauri::command]
+async fn sync_run(
+    sync: State<'_, Sync>,
+    store: State<'_, Store>,
+    choices: Option<github::Choices>,
+) -> Result<github::Report> {
+    sync.run(&store, choices).await
+}
+
+#[tauri::command]
+async fn sync_logout(sync: State<'_, Sync>, store: State<'_, Store>) -> Result<()> {
+    sync.logout(&store).await
+}
+
+#[tauri::command]
 fn cancel_transfer(transfers: State<Transfers>, transfer_id: String) {
     if let Some(cancel) = transfers.0.lock().unwrap().get(&transfer_id) {
         cancel.store(true, Ordering::Relaxed);
@@ -667,6 +726,7 @@ fn main() {
             app.manage(Store::new(dir.clone()));
             app.manage(Keys::new(dir));
             app.manage(Transfers::default());
+            app.manage(Sync::new());
             app.manage(update::Pending::default());
             app.manage(Sessions::default());
             app.manage(Externals::default());
@@ -735,6 +795,16 @@ fn main() {
             list_trash,
             restore_trash,
             erase_trash,
+            sync_status,
+            sync_login_start,
+            sync_login_page,
+            sync_login_finish,
+            sync_login_cancel,
+            sync_prepare,
+            sync_create,
+            sync_unlock,
+            sync_run,
+            sync_logout,
             update::check_update,
             update::install_update,
         ])

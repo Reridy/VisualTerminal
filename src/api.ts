@@ -14,7 +14,7 @@ export interface Host {
 export interface AppError {
   code: string;
   message: string;
-  hostKey?: { algorithm: string; fingerprint: string; key: string; previous: string | null };
+  hostKey?: { algorithm: string; fingerprint: string; key: string; previous: string | null; peer: boolean | null };
 }
 
 export interface KeyInfo {
@@ -23,6 +23,39 @@ export interface KeyInfo {
   algorithm: string;
   fingerprint: string;
   publicKey: string;
+}
+
+/** 다른 PC와 주고받는 서버 정보 */
+export interface SharedHost {
+  name: string;
+  address: string;
+  port: number;
+  user: string;
+  key: boolean;
+}
+
+export interface SyncStatus {
+  supported: boolean;
+  loggedIn: boolean;
+  ready: boolean;
+  login: string;
+  repo: string;
+  syncedAt: number;
+}
+
+export interface SyncReport {
+  /** null은 그쪽에서 지웠다는 뜻이다. */
+  conflicts: { id: string; mine: SharedHost | null; theirs: SharedHost | null }[];
+  revision: number;
+  removed: string[];
+  forgotten: string[];
+  /** 이 PC에는 반영했지만 GitHub에 올리지 못한 이유 */
+  problem: AppError | null;
+}
+
+export interface SyncChoices {
+  revision: number;
+  hosts: Record<string, "mine" | "theirs">;
 }
 
 export interface FileEntry {
@@ -174,11 +207,19 @@ const channels = (handlers: TerminalHandlers) => ({
   onClosed: new Channel<Closed>(handlers.closed),
 });
 
+/** 서버 목록을 고쳤음을 알려, 다른 PC와 맞추게 한다(sync.ts). */
+function changed<T>(saved: Promise<T>) {
+  return saved.then((value) => {
+    window.dispatchEvent(new Event("list-changed"));
+    return value;
+  });
+}
+
 export const api = {
   listHosts: () => invoke<Host[]>("list_hosts"),
-  saveHost: (host: Host) => invoke<Host>("save_host", { host }),
-  deleteHost: (id: string) => invoke<void>("delete_host", { id }),
-  trustHostKey: (id: string, key: string) => invoke<void>("trust_host_key", { id, key }),
+  saveHost: (host: Host) => changed(invoke<Host>("save_host", { host })),
+  deleteHost: (id: string) => changed(invoke<void>("delete_host", { id })),
+  trustHostKey: (id: string, key: string) => changed(invoke<void>("trust_host_key", { id, key })),
   forgetHostKey: (id: string) => invoke<void>("forget_host_key", { id }),
   hasSavedSecret: (id: string) => invoke<boolean>("has_saved_secret", { id }),
   forgetSecret: (id: string) => invoke<void>("forget_secret", { id }),
@@ -272,7 +313,7 @@ export const api = {
     invoke<Preview>("preview_file", { sessionId, path, big }),
   listFavorites: (hostId: string) => invoke<string[]>("list_favorites", { hostId }),
   setFavorite: (hostId: string, path: string, on: boolean) =>
-    invoke<string[]>("set_favorite", { hostId, path, on }),
+    changed(invoke<string[]>("set_favorite", { hostId, path, on })),
   searchFiles: (sessionId: string, dir: string, query: string) =>
     invoke<{ entries: FileEntry[]; partial: boolean }>("search_files", { sessionId, dir, query }),
   fileProperties: (sessionId: string, path: string) =>
@@ -305,6 +346,17 @@ export const api = {
     invoke<boolean>("sync_external", { id, sessionId, overwrite }),
   showExternal: (id: string) => invoke<void>("show_external", { id }),
   closeExternal: (id: string) => invoke<void>("close_external", { id }),
+
+  syncStatus: () => invoke<SyncStatus>("sync_status"),
+  syncLoginStart: () => invoke<string>("sync_login_start"),
+  syncLoginPage: () => invoke<void>("sync_login_page"),
+  syncLoginFinish: () => invoke<void>("sync_login_finish"),
+  syncLoginCancel: () => invoke<void>("sync_login_cancel"),
+  syncPrepare: () => invoke<{ repo: string; exists: boolean }>("sync_prepare"),
+  syncCreate: (passphrase: string, replace: boolean) => invoke<void>("sync_create", { passphrase, replace }),
+  syncUnlock: (passphrase: string) => invoke<void>("sync_unlock", { passphrase }),
+  syncRun: (choices: SyncChoices | null) => invoke<SyncReport>("sync_run", { choices }),
+  syncLogout: () => invoke<void>("sync_logout"),
 
   checkUpdate: () => invoke<UpdateStatus>("check_update"),
   installUpdate: (onProgress: (percent: number) => void) =>

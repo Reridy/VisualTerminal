@@ -1,6 +1,6 @@
 [package]
 name = "visual-terminal"
-version = "0.8.1"
+version = "0.9.0"
 edition = "2021"
 
 [build-dependencies]
@@ -29,9 +29,19 @@ zeroize = "1.9.2"
 futures-util = "0.3.34"
 encoding_rs = "0.8.44"
 open = "5"
+# 업데이트 기능이 이미 쓰는 것과 같은 버전이다. 암호화 구현도 같은 ring을 쓴다.
+reqwest = { version = "0.13", default-features = false, features = ["json", "form", "rustls-no-provider", "system-proxy"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 
 [dev-dependencies]
 tempfile = "3"
+
+# 암호를 키로 바꾸는 계산은 일부러 무겁게 만들어져 있어 최적화 없이는 시험이 너무 느리다.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
 
 [profile.release]
 strip = true

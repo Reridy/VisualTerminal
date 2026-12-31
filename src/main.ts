@@ -9,6 +9,7 @@ import { EditorTab } from "./editor-tab";
 import { ExternalTab } from "./external-tab";
 import { editHost } from "./host-form";
 import { manageKeys } from "./keys";
+import { startSync } from "./sync";
 import { TerminalTab } from "./terminal-tab";
 import { startUpdates } from "./update";
 
@@ -88,6 +89,14 @@ async function remove(host: Host) {
   await refresh();
 }
 
+/** 다른 PC에서 온 서버라 이 PC의 키를 아직 고르지 않았는지 */
+const needsKey = (host: Host) => host.auth === "key" && !host.keyPath;
+
+function open(host: Host) {
+  if (needsKey(host)) void edit(host);
+  else openTerminal(host);
+}
+
 function hostItem(host: Host) {
   const port = host.port === 22 ? "" : `:${host.port}`;
   const main = el(
@@ -95,12 +104,13 @@ function hostItem(host: Host) {
     { type: "button", className: "host-main", title: "더블클릭하면 접속합니다" },
     el("strong", {}, host.name),
     el("span", {}, `${host.user}@${host.address}${port}`),
+    ...(needsKey(host) ? [el("span", { className: "needs-key" }, "이 PC의 키를 골라 주세요")] : []),
   );
-  main.addEventListener("dblclick", () => openTerminal(host));
+  main.addEventListener("dblclick", () => open(host));
   main.addEventListener("keydown", (e) => {
     if (e.key === "Enter") {
       e.preventDefault();
-      openTerminal(host);
+      open(host);
     }
   });
   return el(
@@ -110,7 +120,7 @@ function hostItem(host: Host) {
     el(
       "div",
       { className: "host-actions" },
-      button("접속", () => openTerminal(host), "connect"),
+      button("접속", () => open(host), "connect"),
       button("수정", () => void edit(host)),
       button("삭제", () => void remove(host)),
     ),
@@ -167,3 +177,7 @@ void getCurrentWindow().onCloseRequested(async (event) => {
 startUpdates($("update"), () => terminals().some((t) => t.connected), unsaved);
 $("add-host").addEventListener("click", () => void edit());
 void refresh();
+startSync($("sync"), async () => {
+  await refresh();
+  for (const { id } of hosts) window.dispatchEvent(new CustomEvent("favorites", { detail: id }));
+});
