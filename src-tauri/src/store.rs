@@ -12,6 +12,7 @@ use std::{
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::{
+    ai,
     error::{AppError, Result},
     secrets,
     sync::{self, Local, Shared, SharedHost},
@@ -76,6 +77,11 @@ impl Host {
         known_id(&self.address, self.port) == known_id(&other.address, other.port)
     }
 
+    /// AI에 허용한 뒤 서버 정보가 바뀌었는지 비교하는 값
+    pub fn login(&self) -> String {
+        format!("{}@{}", self.user, known_id(&self.address, self.port))
+    }
+
     fn same_login(&self, other: &Self) -> bool {
         self.address == other.address
             && self.port == other.port
@@ -137,6 +143,8 @@ const HOSTS: &str = "hosts.json";
 const KNOWN: &str = "known_hosts.json";
 const FAVORITES: &str = "favorites.json";
 const SYNC: &str = "sync.json";
+const AI: &str = "ai.json";
+const AI_LOG: &str = "ai-log.json";
 
 type Known = sync::Known;
 /// 서버의 id마다 즐겨 찾는 폴더
@@ -297,6 +305,32 @@ impl Store {
             Err(e) if e.kind() != ErrorKind::NotFound => Err(AppError::storage("동기화 기록을 지우지 못했습니다.", e)),
             _ => Ok(()),
         }
+    }
+
+    // ---------- AI 연결 ----------
+
+    pub fn ai(&self) -> Result<ai::Settings> {
+        let _guard = self.lock.lock().unwrap();
+        self.read(AI)
+    }
+
+    pub fn change_ai(&self, change: impl FnOnce(&mut ai::Settings)) -> Result<()> {
+        let _guard = self.lock.lock().unwrap();
+        let mut settings: ai::Settings = self.read(AI)?;
+        change(&mut settings);
+        self.write(AI, &settings)
+    }
+
+    pub fn ai_log(&self) -> Result<Vec<ai::Entry>> {
+        let _guard = self.lock.lock().unwrap();
+        self.read(AI_LOG)
+    }
+
+    pub fn change_ai_log(&self, change: impl FnOnce(&mut Vec<ai::Entry>)) -> Result<()> {
+        let _guard = self.lock.lock().unwrap();
+        let mut log: Vec<ai::Entry> = self.read(AI_LOG)?;
+        change(&mut log);
+        self.write(AI_LOG, &log)
     }
 
     pub fn has_hosts(&self) -> bool {

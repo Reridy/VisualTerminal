@@ -287,7 +287,7 @@ pub fn mark_untrusted(_: &Path) -> std::io::Result<()> {
 }
 
 /// 글자의 방향을 바꾸는 보이지 않는 문자. exe 파일을 'png'로 끝나는 것처럼 보이게 할 수 있다.
-fn turns_text(c: char) -> bool {
+pub fn turns_text(c: char) -> bool {
     matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 

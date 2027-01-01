@@ -2,6 +2,7 @@ import "@xterm/xterm/css/xterm.css";
 import "./style.css";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { startAi } from "./ai";
 import { api, toAppError, type Host, type Screen } from "./api";
 import { DocumentTab, opensOutside, type Tab } from "./document-tab";
 import { button, confirmDanger, el, notify } from "./dom";
@@ -174,6 +175,7 @@ void getCurrentWindow().onCloseRequested(async (event) => {
   if (ok) await getCurrentWindow().destroy();
 });
 
+startAi($("ai"));
 startUpdates($("update"), () => terminals().some((t) => t.connected), unsaved);
 $("add-host").addEventListener("click", () => void edit());
 void refresh();

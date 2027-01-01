@@ -5,6 +5,7 @@
 use std::{collections::HashMap, time::Duration};
 
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 use crate::{
     error::{AppError, Result},
@@ -230,6 +231,53 @@ pub async fn sample(server: &Lease) -> Result<Sample> {
     let output = server.run_with(&script(SAMPLE, &[]), &b""[..], MAX_OUTPUT, Some(Duration::from_secs(10)), None).await?;
     parse(&String::from_utf8_lossy(&output.stdout))
         .ok_or_else(|| AppError::new("failed", format!("서버의 상태를 읽지 못했습니다. {}", output.stderr.trim())))
+}
+
+/// AI에 알려 줄 요약. CPU 사용률은 1초 사이를 두고 두 번 재서 구한다.
+pub async fn summary(server: &Lease) -> Result<Value> {
+    let before = sample(server).await?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    Ok(summarize(&before, &sample(server).await?))
+}
+
+fn summarize(before: &Sample, now: &Sample) -> Value {
+    const TOP: usize = 10;
+    let percent = |part: u64, whole: u64| (part as f64 / whole.max(1) as f64 * 1000.0).round() / 10.0;
+    let elapsed = match (&before.cpu, &now.cpu) {
+        (Some(a), Some(b)) if b.total > a.total => Some((b.total - a.total, b.busy.saturating_sub(a.busy))),
+        _ => None,
+    };
+    let used = |p: &Process| {
+        let old = before.processes.iter().flatten().find(|o| (o.pid, o.start) == (p.pid, p.start));
+        p.ticks.saturating_sub(old.map_or(p.ticks, |o| o.ticks))
+    };
+    let top = |key: &dyn Fn(&Process) -> u64| {
+        let mut sorted: Vec<_> = now.processes.iter().flatten().collect();
+        sorted.sort_by_key(|p| std::cmp::Reverse(key(p)));
+        sorted.truncate(TOP);
+        let show = |p: &Process| {
+            json!({
+                "name": p.name, "pid": p.pid, "user": p.user, "memory_bytes": p.memory,
+                "cpu_percent": elapsed.map(|(total, _)| percent(used(p), total)),
+            })
+        };
+        sorted.into_iter().map(show).collect::<Vec<_>>()
+    };
+    json!({
+        "uptime_seconds": now.uptime,
+        "cpu_percent": elapsed.map(|(total, busy)| percent(busy, total)),
+        "cpu_cores": now.cpu.as_ref().and_then(|c| c.cores),
+        "memory": now.memory.as_ref().map(|m| json!({
+            "total_bytes": m.total, "available_bytes": m.available,
+            "swap_total_bytes": m.swap_total, "swap_free_bytes": m.swap_free,
+        })),
+        "disks": now.disks.as_ref().map(|disks| disks.iter().map(|d| json!({
+            "path": d.path, "size_bytes": d.size, "available_bytes": d.available,
+            "used_percent": percent(d.used, d.used + d.available),
+        })).collect::<Vec<_>>()),
+        "top_by_cpu": top(&used),
+        "top_by_memory": top(&|p: &Process| p.memory),
+    })
 }
 
 #[derive(Clone, Copy, Deserialize)]

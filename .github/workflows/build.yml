@@ -42,6 +42,9 @@ jobs:
           UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
       - run: cargo test --locked
         working-directory: src-tauri
+      # 설치 파일에 연결 프로그램이 들어 있는지, AI 앱이 켜 둔 동안에도 다시 설치되는지, 실제 앱과 통신하는지 확인한다.
+      - run: node tests/windows/ai.mjs
+        timeout-minutes: 5
       - uses: actions/upload-artifact@v4
         with:
           name: VisualTerminal-windows

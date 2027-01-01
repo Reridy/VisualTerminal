@@ -12,6 +12,7 @@ import http from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { connectAi } from "../mcp-client.mjs";
 
 const APP = resolve("src-tauri/target/debug/visual-terminal");
 const OUT = resolve("tests/e2e/out");
@@ -115,14 +116,20 @@ async function closeApp() {
 const shot = async (name) => writeFileSync(join(OUT, `${name}.png`), Buffer.from(await s("GET", "/screenshot"), "base64"));
 
 const text = (css) => js("return [...document.querySelectorAll(arguments[0])].filter(e => e.offsetParent || e.closest('dialog')).map(e => e.textContent).join('\\n')", css);
+/** 목록 끝에 조금만 보이는 단추는 WebDriver가 누르지 못하므로 먼저 보이게 한다. */
+async function pressElement(el) {
+  await js("arguments[0].scrollIntoView({ block: 'nearest' })", el);
+  await s("POST", `/element/${Object.values(el)[0]}/click`, {});
+}
 async function click(label, scope = "body") {
   // 창이 겹쳐 있으면 맨 위의 창에서 찾는다.
   const el = await until(`'${label}' 버튼`, () =>
     js("return [...document.querySelectorAll(arguments[0] + ' button')].reverse().find(b => (b.textContent === arguments[1] || b.ariaLabel === arguments[1]) && b.getClientRects().length) ?? null", scope, label));
-  await s("POST", `/element/${Object.values(el)[0]}/click`, {});
+  await pressElement(el);
 }
 async function type(css, value) {
   const id = await until(css, () => find(css));
+  await js("document.querySelector(arguments[0]).scrollIntoView({ block: 'nearest' })", css);
   await s("POST", `/element/${id}/clear`, {});
   await s("POST", `/element/${id}/value`, { text: value });
 }
@@ -166,7 +173,7 @@ async function addHost({ name, address = "127.0.0.1", port = SSH_PORT, key, stor
 }
 async function hostButton(name, label) {
   const el = await js("return [...document.querySelectorAll('#hosts li')].find(l => l.querySelector('strong').textContent === arguments[0]).querySelectorAll('.host-actions button')[arguments[1]]", name, ["접속", "수정", "삭제"].indexOf(label));
-  await s("POST", `/element/${Object.values(el)[0]}/click`, {});
+  await pressElement(el);
 }
 async function closeTab(connected) {
   await click(await js("return document.querySelector('.tab.active .icon').ariaLabel"));
@@ -210,7 +217,7 @@ const waitTransfer = async (part, timeout = 30000) => {
 
 // ---------- 시험 ----------
 const results = [];
-// E2E_ONLY=편집 처럼 주면 이름이 맞는 시험만 한다. 앞선 시험에 기대지 않는 묶음(탐색, 터미널, 화면, 편집, 관리자, 시스템, 앱, 동기화)에만 쓸 수 있다.
+// E2E_ONLY=편집 처럼 주면 이름이 맞는 시험만 한다. 앞선 시험에 기대지 않는 묶음(탐색, 터미널, 화면, 편집, 관리자, 시스템, 앱, AI, 동기화)에만 쓸 수 있다.
 const only = process.env.E2E_ONLY;
 async function test(name, fn) {
   if (only && !name.match(only)) return;
@@ -907,13 +914,17 @@ try {
   const selectedNames = () => js("return [...document.querySelectorAll(arguments[0] + ' tbody tr.selected')].map(r => r.dataset.name)", files);
   const press = async (...held) => { await js("document.querySelector(arguments[0]).focus()", list); await key(...held); };
   // WebKitWebDriver는 오른쪽 단추를 뗄 때 왼쪽 단추를 뗀 것으로 보내 클릭이 더 생긴다. 그래서 이벤트를 직접 보낸다.
-  const rightClick = (name) => js(`
+  const rightClick = async (name) => {
+    // 새로 고친 목록에 아직 나타나지 않은 파일이면 빈 곳의 메뉴가 열리므로 기다린다.
+    if (name) await until(`'${name}' 파일`, async () => (await rowNames()).includes(name));
+    await js(`
     const list = document.querySelector(arguments[0]);
     const row = [...list.querySelectorAll("tbody tr")].find(r => r.dataset.name === arguments[1]);
     const target = row?.querySelector("button") ?? list;
     const box = target.getBoundingClientRect();
     target.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, clientX: box.x + 40, clientY: box.y + 10 }));
   `, list, name ?? null);
+  };
   async function dragTo(name, target, held) {
     const row = (n) => js("return [...document.querySelectorAll(arguments[0] + ' tbody tr')].find(r => r.dataset.name === arguments[1]).querySelector('button')", files, n);
     const [from, to] = [await row(name), await row(target)];
@@ -2403,6 +2414,286 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
     await openApps("installed");
     await waitText(`${apps} .job`, "작업이 도중에 멈췄습니다");
     await click("닫기", apps);
+    await closeTab(true);
+  });
+
+  // ---------- 조각 10 ----------
+  const aiSettings = "dialog.ai-settings";
+  const aiAsk = "dialog.ai-ask";
+  const ais = [];
+  const newAi = async (options) => {
+    const ai = await connectAi(resolve("src-tauri/target/debug/vt-mcp"), { env: { ...process.env, XDG_DATA_HOME: join(tmp, "data") }, ...options });
+    ais.push(ai);
+    return ai;
+  };
+  /** 확인 창의 단추. 창이 뜬 뒤 1초 동안은 눌리지 않는다. */
+  const decide = async (label) => {
+    await until(`'${label}' 켜짐`, () => js("return [...document.querySelectorAll(arguments[0] + ' .actions button')].find(b => b.textContent === arguments[1])?.disabled === false", aiAsk, label));
+    await click(label, aiAsk);
+    await until("확인 창 닫힘", () => js("return !document.querySelector(arguments[0])", aiAsk));
+  };
+  const openAi = async () => {
+    await click("AI 연결", "#ai");
+    await until("AI 설정", () => js("return !!document.querySelector(arguments[0])", aiSettings));
+  };
+  const closeAi = () => click("닫기", aiSettings);
+  const toggleBox = (selector) => js("document.querySelector(arguments[0]).click()", selector);
+  const chooseCommands = (value) => js("const s = document.querySelector(arguments[0] + ' [name=commands]'); s.value = arguments[1]; s.dispatchEvent(new Event('change'))", aiSettings, value);
+  const lastLog = () => JSON.parse(readFileSync(join(tmp, "data/io.github.reridy.visualterminal/ai-log.json"), "utf8")).at(-1);
+  let ai;
+  const S = { server: "편집 서버" };
+
+  await test("AI 1·3: 꺼져 있으면 볼 수 없고, 켜도 연결마다 허용받고 허용한 서버만 보인다", async () => {
+    await browse(home);
+    ai = await newAi();
+    assert.deepEqual((await ai.tools()).filter((t) => !t.annotations.readOnlyHint).map((t) => t.name), ["run_command"]);
+    assert.match((await ai.call("list_servers")).text, /'AI 연결'을 켜/);
+
+    assert.ok((await text("#ai")).includes("꺼짐"));
+    await openAi();
+    await toggleBox(`${aiSettings} [name=enabled]`);
+    await waitText("#ai", "켜짐");
+    await closeAi();
+    let call = ai.call("list_servers");
+    await waitText(aiAsk, "시험 AI");
+    await shot("16-connect");
+    await decide("거절");
+    assert.match((await call).text, /거절했습니다/);
+    assert.match((await ai.call("list_servers")).text, /거절했습니다/, "거절한 연결이 다시 묻지 않아야 한다");
+
+    await openAi();
+    await click("허용", aiSettings);
+    await waitText("#ai", "1개 연결됨");
+    assert.match((await ai.call("list_servers")).text, /볼 수 있는 서버가 없습니다/);
+    assert.match((await ai.call("server_status", S)).text, /그런 서버가 없습니다/);
+    await js("[...document.querySelectorAll(arguments[0] + ' .ai-hosts li')].find(l => l.textContent.includes('편집 서버')).querySelector('[name=see]').click()", aiSettings);
+    await waitText(aiSettings, "명령 요청");
+    const servers = JSON.parse((await ai.call("list_servers")).text);
+    assert.deepEqual(servers.map((s) => [s.name, s.user, s.commands, s.folders]), [["편집 서버", USER, false, []]]);
+    await closeAi();
+
+    // 새 연결은 다시 묻는다. 새 규격(2026-07-28)으로 말하는 AI 앱도 된다.
+    const other = await newAi({ name: "새 규격", modern: true });
+    assert.equal((await other.tools()).length, 8);
+    call = other.call("list_servers");
+    await waitText(aiAsk, "새 규격");
+    await decide("허용");
+    assert.ok(!(await call).error);
+    await openAi();
+    await js("[...document.querySelectorAll(arguments[0] + ' .ai-list .row')].find(r => r.textContent.includes('새 규격')).querySelector('button:last-child').click()", aiSettings);
+    await until("끊김", async () => !(await text(`${aiSettings} .ai-list .row`)).includes("새 규격"));
+    await closeAi();
+    other.close();
+  });
+
+  await test("AI 4: 상태, 서비스, 로그, 설치된 앱을 본다", async () => {
+    const aiBin = `${home}/ai-bin`;
+    mkdirSync(aiBin, { recursive: true });
+    // 시험 환경에는 systemd가 없어 받은 인자를 보여주는 가짜를 쓴다.
+    for (const name of ["systemctl", "journalctl"]) writeFileSync(`${aiBin}/${name}`, `#!/bin/sh\necho "${name} $*"\n`, { mode: 0o755 });
+    writeFileSync(`${home}/.bashrc`, `${readFileSync(`${home}/.bashrc`, "utf8")}PATH=${aiBin}:$PATH\n`);
+    const status = await ai.call("server_status", S);
+    const value = JSON.parse(status.text.slice(status.text.indexOf("\n")));
+    const total = Number(run("free", ["-b"]).split("\n")[1].split(/\s+/)[1]);
+    assert.equal(value.memory.total_bytes, total);
+    assert.ok(value.cpu_percent >= 0 && value.cpu_percent <= 100 && value.top_by_memory.length > 0 && value.disks.length > 0, status.text);
+    assert.match((await ai.call("list_services", { ...S, failed_only: true })).text, /--type=service.*--state=failed/);
+    const logs = (await ai.call("service_logs", { ...S, service: "nginx.service", lines: 20, errors_only: true })).text;
+    assert.match(logs, /systemctl show .* -- nginx\.service/);
+    assert.match(logs, /journalctl .*-n 20 -u nginx\.service -p err/);
+    assert.ok((await ai.call("service_logs", { ...S, service: "--output=cat" })).error);
+    assert.match((await ai.call("list_packages", { ...S, show: "installed", query: "openssh-server" })).text, /"name":"openssh-server"/);
+    assert.match((await ai.call("list_packages", { ...S, show: "updates" })).text, /"reboot_required"/);
+  });
+
+  await test("AI 5: 허용한 폴더 안의 파일만 보고, 링크와 비밀 파일은 막는다", async () => {
+    const box = `${home}/ai box`;
+    mkdirSync(box);
+    writeFileSync(`${box}/읽기.txt`, "안녕 AI\n");
+    writeFileSync(`${box}/긴 글.log`, `${"가".repeat(30000)}\n끝줄\n`);
+    writeFileSync(`${box}/.env`, "TOKEN=1");
+    writeFileSync(`${box}/memo`, readFileSync(userKeys.plain));
+    writeFileSync(`${box}/binary`, Buffer.from([1, 0, 2]));
+    symlinkSync("/etc/passwd", `${box}/밖`);
+    symlinkSync("/etc", `${box}/밖 폴더`);
+    const read = (path, more) => ai.call("read_file", { ...S, path, ...more });
+    assert.match((await read(`${box}/읽기.txt`)).text, /허용한 폴더 밖/);
+    await openAi();
+    const add = async (path) => {
+      await type(`${aiSettings} [name=folder]`, path);
+      await click("폴더 추가", aiSettings);
+    };
+    await add("/");
+    await waitText(`${aiSettings} .error`, "서버 전체(/)는 허용할 수 없습니다");
+    assert.ok(await js("const e = document.querySelector(arguments[0]).getBoundingClientRect(), d = document.querySelector(arguments[1]).getBoundingClientRect(); return e.top >= d.top && e.bottom <= d.bottom", `${aiSettings} .error`, aiSettings), "거절한 이유가 보여야 한다");
+    await add(box);
+    await waitText(`${aiSettings} .ai-folder`, box);
+    await shot("16-settings");
+    await closeAi();
+
+    assert.match((await read(`${box}/읽기.txt`)).text, /안녕 AI/);
+    const long = (await read(`${box}/긴 글.log`, { offset: -100 })).text;
+    assert.ok(long.endsWith("가\n끝줄\n") && !long.includes("\ufffd"), long);
+    assert.ok((await read(`${box}/긴 글.log`)).text.length < 20000);
+    for (const [path, why] of [
+      [`${box}/밖`, /허용한 폴더 밖/], [`${box}/밖 폴더/hostname`, /허용한 폴더 밖/], [`${box}/../.bashrc`, /전체 경로/],
+      [`${box}/.env`, /알려진 파일/], [`${box}/memo`, /알려진 파일/], [`${box}/binary`, /글자 파일이 아니라서/], [`${box}/없음`, /없는 파일/], ["/etc/passwd", /허용한 폴더 밖/],
+    ]) {
+      const answer = await read(path);
+      assert.ok(answer.error && why.test(answer.text), `${path}: ${answer.text}`);
+    }
+    assert.equal(lastLog().detail, "/etc/passwd");
+    assert.match(lastLog().result, /허용한 폴더 밖/);
+    const list = (await ai.call("list_folder", { ...S, path: box })).text;
+    const { entries } = JSON.parse(list.slice(list.indexOf("\n")));
+    assert.deepEqual(entries.filter((e) => e.blocked).map((e) => e.name), [".env"]);
+    assert.deepEqual(entries.find((e) => e.name === "밖 폴더").link, true);
+    assert.ok((await ai.call("list_folder", { ...S, path: `${box}/밖 폴더` })).error);
+  });
+
+  await test("AI 7·8·11: 명령은 켠 서버에서만, 전체를 보여주고 확인받아 실행한다", async () => {
+    const command = (text, reason = "시험") => ai.call("run_command", { ...S, command: text, reason });
+    assert.match((await command("id")).text, /명령 요청을 켜지 않았습니다/);
+    await openAi();
+    await chooseCommands("ask");
+    await until("저장", async () => JSON.parse((await ai.call("list_servers")).text)[0].commands);
+    await closeAi();
+
+    let call = command(`rm -f ${home}/ai-gone; echo 됐다; echo 오류 >&2; exit 3`, "안 쓰는 파일을\n지우려고");
+    writeFileSync(`${home}/ai-gone`, "");
+    await waitText(aiAsk, "파일을 지웁니다");
+    await waitText(aiAsk, `${USER}@127.0.0.1`);
+    await waitText(aiAsk, "안 쓰는 파일을 지우려고");
+    assert.match((await command("id")).text, /앞의 명령이 아직/);
+    // 뜨자마자 누르거나 Enter를 눌러도 실행되지 않는다.
+    assert.equal(await js("const b = [...document.querySelectorAll(arguments[0] + ' .actions button')].at(-1); return b.textContent + b.disabled", aiAsk), "실행true");
+    await sleep(1200);
+    await s("POST", "/actions", { actions: [{ type: "key", id: "kb", actions: [{ type: "keyDown", value: "\uE007" }, { type: "keyUp", value: "\uE007" }] }] });
+    await sleep(300);
+    assert.ok(existsSync(`${home}/ai-gone`) && (await text(aiAsk)).includes("실행"));
+    await shot("16-command");
+    await decide("실행");
+    let { text: answer } = await call;
+    assert.match(answer, /종료 코드: 3\n\n\[표준 출력\]\n됐다\n\n\n\[오류 출력\]\n오류/);
+    assert.ok(!existsSync(`${home}/ai-gone`));
+    assert.deepEqual([lastLog().result, lastLog().client], ["실패(종료 코드 3)", "시험 AI"]);
+
+    call = command("touch ~/ai-no");
+    await waitText(aiAsk, "touch ~/ai-no");
+    await decide("거절");
+    assert.match((await call).text, /허락하지 않았습니다/);
+    assert.ok(!existsSync(`${home}/ai-no`));
+    assert.equal(lastLog().result, "거절");
+
+    // 길어서 가려진 부분이 있으면 끝까지 내려 봐야 실행할 수 있다.
+    call = command(`echo 시작\n${"\n".repeat(60)}echo 숨은 끝`);
+    await waitText(aiAsk, "끝까지 내려 보면");
+    await sleep(1200);
+    assert.ok(await js("return [...document.querySelectorAll(arguments[0] + ' .actions button')].at(-1).disabled", aiAsk));
+    await js("const c = document.querySelector(arguments[0] + ' .ai-command'); c.scrollTop = c.scrollHeight", aiAsk);
+    await decide("실행");
+    assert.match((await call).text, /숨은 끝/);
+
+    // AI 앱이 취소하면 확인 창도 사라진다.
+    call = command("echo 취소");
+    await waitText(aiAsk, "echo 취소");
+    ai.cancel(call.id);
+    await until("확인 창 닫힘", () => js("return !document.querySelector(arguments[0])", aiAsk));
+  });
+
+  await test("AI 9·10: 보이지 않는 문자와 관리자 명령은 묻지도 않고 막고, 숨겨 불러도 권한을 얻지 못한다", async () => {
+    writeFileSync("/etc/sudoers.d/vt-e2e", `${USER} ALL=(ALL) NOPASSWD: ALL\n`);
+    const command = (text) => ai.call("run_command", { ...S, command: text, reason: "" });
+    for (const [bad, why] of [["sudo id", /관리자 권한/], ["s'u'do id", /관리자 권한/], ["ls\u200b", /보이지 않는 문자/], ["x".repeat(4001), /너무 깁니다/]]) {
+      const answer = await command(bad);
+      assert.ok(answer.error && why.test(answer.text), `${bad.slice(0, 20)}: ${answer.text}`);
+    }
+    assert.ok(!(await js("return !!document.querySelector(arguments[0])", aiAsk)));
+    const call = command("x=$(echo c3Vkbw== | base64 -d); $x -n id -u; id -u");
+    await waitText(aiAsk, "다른 프로그램 코드를 실행합니다");
+    await decide("실행");
+    const { text: answer } = await call;
+    assert.match(answer, new RegExp(`\\[표준 출력\\]\\n${uid}\\n`), answer);
+    assert.match(answer, /no new privileges/i);
+    writeFileSync("/etc/sudoers.d/vt-e2e", `${USER} ALL=(ALL) ALL\n`);
+  });
+
+  await test("AI 8·12: 확인을 끈 서버에서는 바로 실행하고, 멈추면 서버에서도 멈춘다", async () => {
+    await openAi();
+    await chooseCommands("trust");
+    await waitText("dialog", "아무 확인 없이");
+    await shot("16-trust");
+    await click("취소", "dialog");
+    await until("되돌아감", () => js("return document.querySelector(arguments[0] + ' [name=commands]').value === 'ask'", aiSettings));
+    await chooseCommands("trust");
+    await click("확인하지 않기", "dialog");
+    const command = (text) => ai.call("run_command", { ...S, command: text, reason: "" });
+    await until("저장", async () => JSON.parse(readFileSync(join(tmp, "data/io.github.reridy.visualterminal/ai.json"), "utf8")).hosts
+      && readFileSync(join(tmp, "data/io.github.reridy.visualterminal/ai.json"), "utf8").includes('"trust"'));
+    await closeAi();
+    assert.match((await command("echo 바로")).text, /바로/);
+    assert.equal(lastLog().result, "성공 (앱에서 확인하지 않음)");
+    assert.match((await command("sudo id")).text, /관리자 권한/);
+
+    // 실제로는 6.9MB다. 뺀 양과 끝부분이 맞아야 한다.
+    const big = (await command("seq 1 1000000")).text;
+    const [, cut] = big.match(/가운데 (\d+)바이트를 뺐습니다/);
+    assert.ok(big.length < 60000 && Math.abs(Number(cut) - (6888896 - 40000)) < 10 && big.includes("\n1000000\n"), `${big.length} ${cut} ${big.slice(-100)}`);
+
+    const running = () => { try { return run("pgrep", ["-u", USER, "-f", "sleep 98765"]).trim(); } catch { return ""; } };
+    let call = command("sleep 98765 & sleep 98765; echo 끝");
+    await until("실행 중", running);
+    await waitText("#ai", "실행 중: sleep 98765");
+    await shot("16-running");
+    await click("중지", "#ai");
+    assert.match((await call).text, /사용자가 명령을 멈췄습니다/);
+    await until("서버에서 멈춤", () => !running());
+    assert.match(lastLog().result, /^멈춤/);
+
+    // AI 앱이 꺼지면 하던 명령도 멈춘다.
+    call = command("sleep 98765");
+    await until("실행 중", running);
+    ai.close();
+    await until("서버에서 멈춤", () => !running());
+  });
+
+  await test("AI 1·2·13: 기록을 보고, 연결 방법을 안내하고, 서버 정보를 바꾸거나 끄면 더는 보이지 않는다", async () => {
+    ai = await newAi();
+    let call = ai.call("list_servers");
+    await waitText(aiAsk, "시험 AI");
+    await decide("허용");
+    assert.equal(JSON.parse((await call).text).length, 1);
+    await openAi();
+    await js("document.querySelectorAll(arguments[0] + ' details').forEach(d => d.open = true)", aiSettings);
+    await waitText(aiSettings, "claude mcp add --transport stdio --scope user visualterminal");
+    await waitText(`${aiSettings} .ai-log`, "echo 바로");
+    assert.ok(!(await text(`${aiSettings} .ai-log`)).includes("안녕 AI"), "읽은 내용은 기록하지 않는다");
+    await click("확장 파일 만들기", aiSettings);
+    await waitText(aiSettings, "VisualTerminal.mcpb");
+    assert.match(run("python3", ["-I", "-m", "zipfile", "-l", join(downloads, "VisualTerminal.mcpb")]), /server\/vt-mcp/);
+    await js("document.querySelector(arguments[0] + ' .ai-log').scrollIntoView()", aiSettings);
+    await shot("16-log");
+    await click("기록 지우기", aiSettings);
+    await waitText(aiSettings, "아직 기록이 없습니다");
+    await closeAi();
+
+    await hostButton("편집 서버", "수정");
+    await type("dialog [name=address]", "localhost");
+    await click("저장", "dialog");
+    await waitDialogGone();
+    assert.match((await ai.call("list_servers")).text, /볼 수 있는 서버가 없습니다/);
+    await hostButton("편집 서버", "수정");
+    await type("dialog [name=address]", "127.0.0.1");
+    await click("저장", "dialog");
+    await waitDialogGone();
+
+    await openAi();
+    await toggleBox(`${aiSettings} [name=enabled]`);
+    await waitText("#ai", "꺼짐");
+    await closeAi();
+    assert.match((await ai.call("list_servers")).text, /연결이 끊어졌습니다|'AI 연결'을 켜/);
+    assert.match((await ai.call("list_servers")).text, /'AI 연결'을 켜/);
+    ais.forEach((a) => a.close());
     await closeTab(true);
   });
 

@@ -23,6 +23,7 @@ use zeroize::Zeroizing;
 use crate::{
     error::{AppError, Result},
     ssh::Handle,
+    store::Host,
 };
 
 /// 화면이 아직 그리지 못한 출력이 이만큼 쌓이면 서버에서 읽기를 멈춘다.
@@ -51,6 +52,8 @@ enum Control {
 /// SSH 연결 하나. 터미널 탭과 screen 탭이 함께 쓴다.
 struct Connection {
     handle: Handle,
+    /// 접속할 때의 서버 정보. 그 뒤에 고친 내용은 들어 있지 않다.
+    host: Host,
     leases: AtomicUsize,
     /// 파일 화면을 처음 열 때 만들고 연결이 끝날 때까지 함께 쓴다.
     sftp: OnceCell<Arc<SftpSession>>,
@@ -107,7 +110,7 @@ impl Lease {
 
     /// 터미널과 별개로 명령 하나를 실행하고 끝날 때까지 기다린다.
     pub async fn exec(&self, command: &str) -> Result<Output> {
-        let RawOutput { status, stdout, stderr } = self.run(command, b"", EXEC_MAX_OUTPUT).await?;
+        let RawOutput { status, stdout, stderr, .. } = self.run(command, b"", EXEC_MAX_OUTPUT).await?;
         Ok(Output { status, stdout: String::from_utf8_lossy(&stdout).into_owned(), stderr })
     }
 
@@ -137,17 +140,20 @@ impl Lease {
             };
             let read = async {
                 let (mut status, mut stdout, mut stderr) = (None, vec![], vec![]);
+                let (mut stdout_rest, mut stderr_rest) = (Rest::default(), Rest::default());
                 while let Some(msg) = reader.wait().await {
                     match msg {
                         ChannelMsg::Data { data } if stdout.len() < max => stdout.extend_from_slice(&data),
                         ChannelMsg::ExtendedData { data, .. } if stderr.len() < EXEC_MAX_OUTPUT => {
                             stderr.extend_from_slice(&data)
                         }
+                        ChannelMsg::Data { data } => stdout_rest.push(&data),
+                        ChannelMsg::ExtendedData { data, .. } => stderr_rest.push(&data),
                         ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
                         _ => {}
                     }
                 }
-                RawOutput { status, stdout, stderr: String::from_utf8_lossy(&stderr).into_owned() }
+                RawOutput { status, stdout, stderr: String::from_utf8_lossy(&stderr).into_owned(), stdout_rest, stderr_rest }
             };
             let stop = async {
                 let Some(cancel) = cancel else { return std::future::pending().await };
@@ -184,10 +190,35 @@ impl Drop for Lease {
     }
 }
 
+#[derive(Default)]
 pub struct RawOutput {
     pub status: Option<u32>,
     pub stdout: Vec<u8>,
     pub stderr: String,
+    /// 정한 양을 넘은 출력
+    pub stdout_rest: Rest,
+    pub stderr_rest: Rest,
+}
+
+/// 정한 양을 넘은 출력은 끝부분만 남긴다. 오류는 대개 끝에 있다.
+#[derive(Default)]
+pub struct Rest {
+    pub tail: Vec<u8>,
+    /// tail에도 남기지 않고 버린 바이트
+    pub dropped: usize,
+}
+
+impl Rest {
+    const KEEP: usize = 64 << 10;
+
+    fn push(&mut self, data: &[u8]) {
+        self.tail.extend_from_slice(data);
+        if self.tail.len() > 2 * Self::KEEP {
+            let extra = self.tail.len() - Self::KEEP;
+            self.tail.drain(..extra);
+            self.dropped += extra;
+        }
+    }
 }
 
 /// 터미널 없이 실행한 명령의 결과
@@ -272,6 +303,18 @@ impl Sessions {
         Ok(sftp.clone())
     }
 
+    /// 지금 접속해 있는 서버들. 한 서버에 여러 번 접속했으면 하나만 돌려준다.
+    pub fn hosts(&self) -> Vec<(String, Host)> {
+        let mut found: Vec<(String, Host)> = vec![];
+        for (id, session) in self.0.lock().unwrap().iter() {
+            let connection = &session.connection;
+            if !connection.handle.is_closed() && found.iter().all(|(_, h)| *h != connection.host) {
+                found.push((id.clone(), connection.host.clone()));
+            }
+        }
+        found
+    }
+
     /// 명령을 실행하는 동안 탭이 닫혀도 끝까지 마칠 수 있게 연결을 붙잡아 둔다.
     pub fn lease(&self, id: &str) -> Result<Lease> {
         self.connection(id).map(Lease::new)
@@ -281,12 +324,13 @@ impl Sessions {
     pub async fn open(
         &self,
         handle: Handle,
+        host: Host,
         command: Option<String>,
         size: (u32, u32),
         on_data: Channel<InvokeResponseBody>,
         on_closed: Channel<Closed>,
     ) -> Result<String> {
-        let connection = Arc::new(Connection { handle, leases: AtomicUsize::new(0), sftp: OnceCell::new(), admin: Arc::default() });
+        let connection = Arc::new(Connection { handle, host, leases: AtomicUsize::new(0), sftp: OnceCell::new(), admin: Arc::default() });
         self.open_on(connection, command, size, on_data, on_closed).await
     }
 

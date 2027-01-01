@@ -20,6 +20,13 @@ Ubuntu/Debian 서버에 SSH로 접속하고, 화면으로 편하게 다루기 �
 
 GitHub App의 Client ID는 `src-tauri/src/github.rs`에 있다. 비밀이 아니다. Client secret과 개인 키는 쓰지 않는다.
 
+## AI 앱에서 서버 보기(MCP)
+1. 왼쪽 아래의 **AI 연결**을 열어 켜고, 보여 줄 서버를 고른다. 파일은 추가한 폴더 안에서만 보인다.
+2. 같은 창의 **AI 앱에 연결하는 방법**을 따라 Claude Desktop이나 Claude Code에 한 번 등록한다.
+3. 서버에 접속해 두고 AI 앱에서 묻는다. 연결할 때마다 VisualTerminal이 허용할지 묻는다.
+
+AI가 읽은 내용은 그 AI 회사로 전송된다. 무엇을 막고 무엇을 막지 못하는지는 [SPEC.md](SPEC.md)의 조각 10에 있다.
+
 ## 개발
 Node.js 22 이상, Rust, [Tauri 필수 구성 요소](https://v2.tauri.app/start/prerequisites/)가 필요하다.
 
@@ -36,6 +43,8 @@ npm run tauri dev
 npm run e2e:build
 sudo -E env "PATH=$PATH" xvfb-run -a npm run e2e
 ```
+
+설치 파일과 이름 있는 파이프는 GitHub Actions의 Windows에서 `tests/windows/ai.mjs`로 확인한다.
 
 ## 배포
 1. `src-tauri/tauri.conf.json`의 버전을 올리고 `CHANGELOG.md`에 같은 버전 항목을 쓴다.

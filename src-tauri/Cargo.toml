@@ -1,7 +1,9 @@
 [package]
 name = "visual-terminal"
-version = "0.10.0"
+version = "0.11.0"
 edition = "2021"
+# 연결 프로그램(vt-mcp)도 함께 만들어지므로 앱이 어느 쪽인지 정한다.
+default-run = "visual-terminal"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -11,7 +13,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
-tokio = { version = "1", features = ["net", "sync", "time", "macros", "rt", "fs", "io-util"] }
+tokio = { version = "1", features = ["net", "sync", "time", "macros", "rt", "fs", "io-util", "io-std"] }
 uuid = { version = "1", features = ["v4"] }
 russh = { version = "0.67", default-features = false, features = [
     # 기본값에서 aws-lc-rs만 ring으로 바꿨다. Windows에서 cmake/nasm 없이 빌드된다.
@@ -33,6 +35,12 @@ open = "5"
 reqwest = { version = "0.13", default-features = false, features = ["json", "form", "rustls-no-provider", "system-proxy"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
+# AI 앱 연결(MCP). 공식 SDK이고, 연결 프로그램(src/bin/vt-mcp.rs)만 쓴다.
+rmcp = { version = "3.17.1", default-features = false, features = ["server"] }
+zip = { version = "9", default-features = false }
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading"] }
 
 [dev-dependencies]
 tempfile = "3"

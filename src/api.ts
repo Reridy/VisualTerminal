@@ -53,6 +53,44 @@ export interface SyncReport {
   problem: AppError | null;
 }
 
+/** AI가 낸 명령을 받지 않음 / 앱에서 매번 확인 / AI 앱의 확인에 맡김 */
+export type AiCommands = "off" | "ask" | "trust";
+
+export interface AiHost {
+  id: string;
+  name: string;
+  login: string;
+  root: boolean;
+  connected: boolean;
+  grant: { commands: AiCommands; folders: string[] } | null;
+}
+
+export interface AiRequest {
+  id: number;
+  client: string;
+  /** null이면 연결을 허용할지 묻는 것이다. */
+  command: { server: string; user: string; command: string; reason: string; warnings: string[] } | null;
+}
+
+export interface AiState {
+  enabled: boolean;
+  problem: string | null;
+  hosts: AiHost[];
+  connections: { id: number; client: string; access: "new" | "allowed" | "denied" }[];
+  requests: AiRequest[];
+  running: { id: number; server: string; command: string }[];
+}
+
+export interface AiEntry {
+  id: string;
+  at: number;
+  client: string;
+  server: string;
+  action: string;
+  detail: string;
+  result: string;
+}
+
 export interface SyncChoices {
   revision: number;
   hosts: Record<string, "mine" | "theirs">;
@@ -360,6 +398,17 @@ export const api = {
   syncUnlock: (passphrase: string) => invoke<void>("sync_unlock", { passphrase }),
   syncRun: (choices: SyncChoices | null) => invoke<SyncReport>("sync_run", { choices }),
   syncLogout: () => invoke<void>("sync_logout"),
+
+  aiState: () => invoke<AiState>("ai_state"),
+  aiLog: () => invoke<AiEntry[]>("ai_log"),
+  aiClearLog: () => invoke<void>("ai_clear_log"),
+  aiEnable: (on: boolean) => invoke<void>("ai_enable", { on }),
+  aiSetGrant: (id: string, grant: AiHost["grant"]) => invoke<void>("ai_set_grant", { id, grant }),
+  aiAnswer: (id: number, allow: boolean) => invoke<void>("ai_answer", { id, allow }),
+  aiConnection: (id: number, allow: boolean) => invoke<void>("ai_connection", { id, allow }),
+  aiStop: (id: number) => invoke<void>("ai_stop", { id }),
+  aiSetup: () => invoke<string>("ai_setup"),
+  aiMakeExtension: () => invoke<string>("ai_make_extension"),
 
   checkUpdate: () => invoke<UpdateStatus>("check_update"),
   installUpdate: (onProgress: (percent: number) => void) =>

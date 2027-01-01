@@ -87,7 +87,7 @@ dialog {
   padding: 20px;
 }
 dialog::backdrop { background: rgb(0 0 0 / 0.55); }
-dialog form { display: grid; gap: 12px; }
+dialog form, .dialog-body { display: grid; gap: 12px; }
 dialog h2 { font-size: 17px; margin: 0; }
 dialog p { margin: 0; word-break: keep-all; }
 small { color: var(--muted); font-size: 12.5px; }
@@ -380,3 +380,35 @@ dialog:has(.trash) { width: min(720px, calc(100vw - 32px)); }
 .icons .name.dir::before, .icons .name.file::before { display: block; margin: 0 auto 6px; }
 .icons .name.dir::before { width: 44px; height: 34px; }
 .icons .name.file::before { width: 28px; height: 34px; border-width: 1.5px; border-radius: 3px; }
+
+#ai { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 8px 12px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12.5px; }
+#ai .ai-status { flex: 1; min-width: 0; }
+#ai.on .ai-status { color: var(--ok); }
+#ai button { padding: 2px 9px; }
+#ai p { flex-basis: 100%; margin: 0; word-break: keep-all; }
+.ai-running { width: 100%; min-width: 0; list-style: none; margin: 0; padding: 0; }
+.ai-running:empty { display: none; }
+.ai-running li { display: flex; align-items: center; gap: 8px; color: var(--text); }
+.ai-running span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+dialog:is(.ai-ask, .ai-settings) { width: min(600px, calc(100vw - 32px)); }
+.ai-ask h2:focus { outline: none; }
+.ai-command { white-space: break-spaces; max-height: 180px; overflow-y: auto; border: 1px solid var(--line); font-size: 13.5px; }
+.ai-warnings { margin: 0; padding: 8px 10px 8px 28px; color: var(--danger); border: 1px solid var(--danger); border-radius: 6px; word-break: keep-all; }
+.ai-reason { display: grid; gap: 2px; overflow-wrap: anywhere; }
+.ai-note { color: var(--muted); font-size: 12.5px; }
+.ai-rest { display: grid; gap: 10px; }
+.ai-settings h3 { margin: 6px 0 0; font-size: 14px; }
+.ai-settings summary { padding: 4px 0; }
+.ai-settings details > :not(summary) { margin: 6px 0; }
+.ai-settings ol { padding-left: 20px; word-break: keep-all; }
+.ai-settings .command { display: block; }
+:is(.ai-hosts, .ai-list) { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.ai-hosts li { display: grid; gap: 6px; padding: 10px; background: var(--raised); border-radius: 8px; }
+.ai-hosts .choice small { margin-left: auto; }
+.ai-hosts li > span { font-size: 12.5px; color: var(--muted); }
+.ai-commands { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 10px; }
+.ai-folder, .ai-list .row { align-items: center; }
+.ai-hosts button, .ai-list button { padding: 2px 10px; font-size: 12.5px; }
+.ai-log { max-height: 260px; overflow-y: auto; }
+.ai-log li { display: grid; padding: 6px 10px; background: var(--raised); border-radius: 6px; }
+.ai-log code { white-space: pre-wrap; max-height: 80px; overflow-y: auto; }
