@@ -94,7 +94,7 @@ pub async fn pack(
     }
     let kind = if format == Format::Zip { "zip" } else { "tar" };
     let command = script(&[BEGIN, PACK, END].concat(), &[dir, &part(), check_name(target)?, kind]);
-    let output = server.run_with(&command, &list, 1 << 16, None, Some(cancel)).await?;
+    let output = server.run_with(&command, &list[..], 1 << 16, None, Some(cancel)).await?;
     check(&output, cancel, "zip")
 }
 
@@ -114,7 +114,7 @@ pub async fn unpack(
         None => stem.to_owned(),
     };
     let command = script(&[BEGIN, UNPACK, END].concat(), &[dir, &part(), &target, &format!("./{name}")]);
-    let output = server.run_with(&command, b"", 1 << 16, None, Some(cancel)).await?;
+    let output = server.run_with(&command, &b""[..], 1 << 16, None, Some(cancel)).await?;
     check(&output, cancel, "unzip")?;
     Ok(target)
 }

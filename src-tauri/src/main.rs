@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod admin;
+mod admin_files;
 mod archive;
 mod document;
 mod error;
@@ -41,7 +42,7 @@ use zeroize::Zeroizing;
 use document::{Document, Encoding, LineEnd};
 use error::{AppError, Result};
 use external::Externals;
-use files::{Control, Direction, Listing, Outcome, Progress};
+use files::{Control, Direction, Listing, Outcome, Progress, UploadOptions};
 use github::Sync;
 use keys::{KeyInfo, Keys};
 use session::{Closed, Sessions};
@@ -233,12 +234,32 @@ async fn list_files(sessions: State<'_, Sessions>, session_id: String, path: Opt
 }
 
 #[tauri::command]
-async fn make_dir(sessions: State<'_, Sessions>, session_id: String, dir: String, name: String) -> Result<()> {
+async fn make_dir(
+    sessions: State<'_, Sessions>,
+    session_id: String,
+    dir: String,
+    name: String,
+    admin: bool,
+) -> Result<()> {
+    if admin {
+        let path = admin_files::target(&dir, &name)?;
+        return admin_files::make_dir(&sessions.lease(&session_id)?, &path).await;
+    }
     files::make_dir(&*sessions.sftp(&session_id).await?, &dir, &name).await
 }
 
 #[tauri::command]
-async fn create_file(sessions: State<'_, Sessions>, session_id: String, dir: String, name: String) -> Result<()> {
+async fn create_file(
+    sessions: State<'_, Sessions>,
+    session_id: String,
+    dir: String,
+    name: String,
+    admin: bool,
+) -> Result<()> {
+    if admin {
+        let path = admin_files::target(&dir, &name)?;
+        return admin_files::create_file(&sessions.lease(&session_id)?, &path).await;
+    }
     files::create_file(&*sessions.sftp(&session_id).await?, &dir, &name).await
 }
 
@@ -524,6 +545,7 @@ async fn transfer(
     dir: String,
     items: Vec<String>,
     overwrite: bool,
+    admin: Option<Vec<String>>,
     on_progress: Channel<Progress>,
 ) -> Result<Outcome> {
     let cancel = transfers.start(&transfer_id);
@@ -533,7 +555,9 @@ async fn transfer(
         let control = Control::new(&cancel, &report);
         match direction {
             Direction::Upload => {
-                files::upload(&sftp, items.into_iter().map(PathBuf::from).collect(), &dir, overwrite, control).await
+                let server = sessions.lease(&session_id)?;
+                let locals = items.into_iter().map(PathBuf::from).collect();
+                files::upload(&server, &sftp, locals, &dir, UploadOptions { overwrite, admin }, control).await
             }
             Direction::Download => {
                 files::download(&sftp, &dir, &items, &download_dir(&app)?, overwrite, control).await

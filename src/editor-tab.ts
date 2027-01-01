@@ -6,7 +6,7 @@ import { Compartment, EditorState, type Text } from "@codemirror/state";
 import { oneDark } from "@codemirror/theme-one-dark";
 import { EditorView, keymap } from "@codemirror/view";
 import { basicSetup } from "codemirror";
-import { sudoField } from "./admin";
+import { askAdmin } from "./admin";
 import { api, toAppError, type AppError, type RemoteDocument } from "./api";
 import { DocumentTab, OVERWRITE, clock } from "./document-tab";
 import { button, confirmDanger, el, notify, showDialog } from "./dom";
@@ -187,19 +187,8 @@ export class EditorTab extends DocumentTab {
     ]);
   }
 
-  /** 보여줄 내용이 없고 sudo 비밀번호도 이미 확인했으면 묻지 않는다. */
-  private async askAdmin(title: string, confirm: string, notes: Node[]) {
-    const sudo = await sudoField(this.session(), this.host.user);
-    if (!sudo.nodes.length && !notes.length) return true;
-    return showDialog<boolean>({
-      title,
-      body: [...notes, ...sudo.nodes],
-      confirm,
-      submit: async () => {
-        await sudo.unlock();
-        return true;
-      },
-    });
+  private askAdmin(title: string, confirm: string, notes: Node[]) {
+    return askAdmin(this.session(), this.host.user, title, confirm, notes);
   }
 
   private confirmBroken(error: AppError) {

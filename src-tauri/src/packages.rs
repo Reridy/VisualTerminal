@@ -281,7 +281,7 @@ fn parse_list(text: &str) -> Packages {
 }
 
 async fn run(server: &Lease, command: &str) -> Result<(Option<u32>, String, String)> {
-    let output = server.run_with(command, b"", MAX_OUTPUT, Some(TIMEOUT), None).await?;
+    let output = server.run_with(command, &b""[..], MAX_OUTPUT, Some(TIMEOUT), None).await?;
     Ok((output.status, String::from_utf8_lossy(&output.stdout).into_owned(), output.stderr))
 }
 

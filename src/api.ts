@@ -69,7 +69,7 @@ export interface FileEntry {
 
 export interface Outcome {
   files: number;
-  failed: { name: string; message: string }[];
+  failed: { name: string; code: string; message: string }[];
   cancelled: boolean;
 }
 
@@ -265,10 +265,10 @@ export const api = {
 
   listFiles: (sessionId: string, path: string | null) =>
     invoke<{ path: string; entries: FileEntry[] }>("list_files", { sessionId, path }),
-  makeDir: (sessionId: string, dir: string, name: string) =>
-    invoke<void>("make_dir", { sessionId, dir, name }),
-  createFile: (sessionId: string, dir: string, name: string) =>
-    invoke<void>("create_file", { sessionId, dir, name }),
+  makeDir: (sessionId: string, dir: string, name: string, admin: boolean) =>
+    invoke<void>("make_dir", { sessionId, dir, name, admin }),
+  createFile: (sessionId: string, dir: string, name: string, admin: boolean) =>
+    invoke<void>("create_file", { sessionId, dir, name, admin }),
   renameFile: (sessionId: string, dir: string, from: string, to: string) =>
     invoke<void>("rename_file", { sessionId, dir, from, to }),
   deleteFiles: (sessionId: string, dir: string, names: string[]) =>
@@ -283,6 +283,8 @@ export const api = {
       dir: string;
       items: string[];
       overwrite: boolean;
+      /** 올릴 때만 쓴다. 있으면 이 이름들만 관리자 권한으로 올린다. */
+      admin?: string[];
     },
     onProgress: (p: Progress) => void,
   ) => invoke<Outcome>("transfer", { ...args, onProgress: new Channel<Progress>(onProgress) }),

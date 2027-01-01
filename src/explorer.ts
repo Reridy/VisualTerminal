@@ -44,6 +44,7 @@ export class Explorer {
 
   constructor(
     private readonly hostId: string,
+    private readonly user: () => string,
     private readonly openFile: (path: string) => void,
     /** 터미널을 접거나 다시 보여준다. */
     private readonly setWide: (on: boolean) => void,
@@ -152,6 +153,7 @@ export class Explorer {
     const before = this.active;
     const pane = new FilePane({
       hostId: this.hostId,
+      user: this.user,
       transfers: this.transfers,
       openFile: this.openFile,
       openTab: (p) => this.addTab(p),

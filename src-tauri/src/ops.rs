@@ -117,7 +117,7 @@ pub async fn paste(
             Err(e) if e.code == "lost" => return Err(e),
             Err(e) => {
                 let stop = e.code == "full";
-                outcome.failed.push(Failure { name: name.clone(), message: e.message });
+                outcome.failed.push(Failure::new(name, e));
                 if stop {
                     break;
                 }
@@ -173,7 +173,7 @@ async fn paste_one(
     let text = |p: &SftpString| String::from_utf8_lossy(p.as_bytes()).into_owned();
     let moving = if job.moving { "yes" } else { "no" };
     let command = script(COPY, &[&text(&source), &text(&target), &text(&part), how, moving]);
-    let output = server.run_with(&command, b"", 1 << 16, None, Some(cancel)).await?;
+    let output = server.run_with(&command, &b""[..], 1 << 16, None, Some(cancel)).await?;
     match output.status {
         Some(0) => Ok(true),
         _ if cancel.load(Ordering::Relaxed) => Err(AppError::new("cancelled", "취소했습니다.")),
@@ -228,7 +228,7 @@ pub async fn search(server: &Lease, dir: &str, query: &str) -> Result<Found> {
     }
     let start = std::time::Instant::now();
     let command = script(FIND, &[dir, &pattern(query), &(MAX_FOUND + 1).to_string()]);
-    let output = server.run_with(&command, b"", 16 << 20, Some(Duration::from_secs(25)), None).await?;
+    let output = server.run_with(&command, &b""[..], 16 << 20, Some(Duration::from_secs(25)), None).await?;
     let mut entries: Vec<_> = output.stdout.split(|b| *b == 0).filter_map(parse_found).collect();
     let partial = entries.len() > MAX_FOUND || start.elapsed() >= Duration::from_secs(15);
     entries.truncate(MAX_FOUND);

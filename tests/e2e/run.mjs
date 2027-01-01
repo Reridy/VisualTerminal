@@ -169,6 +169,8 @@ async function closeTab(connected) {
   await until("탭 닫힘", () => js("return !document.querySelector('.tab.active') || !document.querySelector('dialog')"));
 }
 
+const waitDialogGone = () => until("창 닫힘", () => js("return !document.querySelector('dialog')"));
+
 // ---------- 파일 화면 ----------
 const files = ".panel:not([hidden]) .files:not([hidden])";
 const jobs = ".panel:not([hidden]) .transfers";
@@ -198,7 +200,7 @@ const waitTransfer = async (part, timeout = 30000) => {
 
 // ---------- 시험 ----------
 const results = [];
-// E2E_ONLY=편집 처럼 주면 이름이 맞는 시험만 한다. 앞선 시험에 기대지 않는 묶음(탐색, 터미널, 화면, 편집, 시스템, 앱, 동기화)에만 쓸 수 있다.
+// E2E_ONLY=편집 처럼 주면 이름이 맞는 시험만 한다. 앞선 시험에 기대지 않는 묶음(탐색, 터미널, 화면, 편집, 관리자, 시스템, 앱, 동기화)에만 쓸 수 있다.
 const only = process.env.E2E_ONLY;
 async function test(name, fn) {
   if (only && !name.match(only)) return;
@@ -626,6 +628,8 @@ try {
       assert.deepEqual(readdirSync(small), []);
       await goTo("/etc");
       await drop([join(tmp, "linked.txt")]);
+      await waitText("dialog", "관리자 권한으로 올릴까요");
+      await click("취소", "dialog");
       await waitText("dialog .failures", "권한이 없습니다");
       await click("닫기", "dialog");
       await click("지우기", jobs);
@@ -1655,6 +1659,182 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
     await click("저장하지 않고 닫기", "dialog");
   });
 
+  const ADMIN_UP = "관리자 권한으로 올리기", ADMIN_MAKE = "관리자 권한으로 만들기";
+  const site = "/srv/vt-e2e";
+  const owned = (path) => { const s = statSync(path); return [s.uid, s.mode & 0o777]; };
+  const makeNew = async (what, name) => {
+    await click(what, files);
+    await type("dialog [name=fileName]", name);
+    await click(what === "새 파일" ? "만들고 열기" : "만들기", "dialog");
+    await waitText("dialog", "관리자 권한으로 만들까요");
+  };
+
+  await test("관리자 1·2·3·7: 거절되면 확인받고 만들며, 주인은 폴더 주인과 같다", async () => {
+    cleanAdminFiles();
+    mkdirSync(etc);
+    await browse(etc); // 비밀번호를 기억하는 접속을 끊고 새로 접속한다
+    await closeTab(true);
+    await browse(etc);
+    await makeNew("새 파일", "a.conf");
+    await type("dialog [name=sudo]", PASSWORD);
+    await click(ADMIN_MAKE, "dialog");
+    await waitText("dialog .error", "관리자 권한(sudo)을 쓸 수 없습니다");
+    await click("취소", "dialog");
+    await waitDialogGone();
+    assert.deepEqual(readdirSync(etc), []);
+    writeFileSync("/etc/sudoers.d/vt-e2e", `${USER} ALL=(ALL) ALL\n`, { mode: 0o440 });
+    await makeNew("새 파일", "a.conf");
+    await type("dialog [name=sudo]", "틀림");
+    await click(ADMIN_MAKE, "dialog");
+    await waitText("dialog .error", "sudo 비밀번호가 맞지 않습니다");
+    assert.deepEqual(readdirSync(etc), []);
+    await type("dialog [name=sudo]", PASSWORD);
+    await shot("16-make");
+    await click(ADMIN_MAKE, "dialog");
+    await until("편집기", () => js("return !!document.querySelector('.tab.document')"));
+    assert.deepEqual(owned(`${etc}/a.conf`), [0, 0o644]);
+    await click("a.conf 탭 닫기");
+    // 비밀번호는 기억해도 확인은 매번 받는다.
+    await makeNew("새 폴더", "새 '폴더");
+    assert.equal(await js("return document.querySelector('dialog [name=sudo]')"), null);
+    await click(ADMIN_MAKE, "dialog");
+    await waitText(`${files} tbody`, "새 '폴더");
+    await waitText(`${files} .shown-command`, "sudo mkdir");
+    assert.deepEqual(owned(`${etc}/새 '폴더`), [0, 0o755]);
+  });
+
+  await test("관리자 1·3·4: 폴더째 올리고, 덮어쓸 때 백업하고 주인과 권한을 지킨다", async () => {
+    await browse(etc);
+    const folder = join(tmp, "admin-up");
+    mkdirSync(join(folder, "안/빈"), { recursive: true });
+    const blob = randomBytes(3 << 20);
+    writeFileSync(join(folder, "안/blob"), blob, { mode: 0o755 });
+    writeFileSync(join(folder, "empty"), "");
+    await drop([folder]);
+    await waitText("dialog", "관리자 권한으로 올릴까요");
+    await shot("16-upload");
+    await click("취소", "dialog");
+    await waitText("dialog .failures", "권한이 없습니다");
+    await click("닫기", "dialog");
+    await click("지우기", jobs);
+    assert.ok(!existsSync(`${etc}/admin-up`));
+    await drop([folder]);
+    await waitText("dialog", "관리자 권한으로 올릴까요");
+    if (await js("return !!document.querySelector('dialog [name=sudo]')")) await type("dialog [name=sudo]", PASSWORD);
+    await click(ADMIN_UP, "dialog");
+    await until("올라감", () => existsSync(`${etc}/admin-up/empty`) && existsSync(`${etc}/admin-up/안/빈`) && existsSync(`${etc}/admin-up/안/blob`));
+    await waitText(`${files} .shown-command`, "sudo cp -r");
+    assert.equal(sha(`${etc}/admin-up/안/blob`), sha(join(folder, "안/blob")));
+    assert.deepEqual(owned(`${etc}/admin-up/안/blob`), [0, 0o644]);
+    assert.deepEqual(owned(`${etc}/admin-up/안/빈`), [0, 0o755]);
+    for (let i = 0; i < 2; i++) await click("지우기", jobs);
+
+    writeFileSync(`${etc}/app.conf`, "old", { mode: 0o640 });
+    chownSync(`${etc}/app.conf`, 0, uid);
+    writeFileSync(join(tmp, "app.conf"), "새 내용");
+    await drop([join(tmp, "app.conf")]);
+    await click("덮어쓰기", "dialog");
+    await waitText("dialog", "/var/backups/visualterminal에 백업");
+    await shot("16-overwrite");
+    await click(ADMIN_UP, "dialog");
+    await until("바뀜", () => readFileSync(`${etc}/app.conf`, "utf8") === "새 내용");
+    assert.deepEqual([...owned(`${etc}/app.conf`), statSync(`${etc}/app.conf`).gid], [0, 0o640, uid]);
+    const backup = readdirSync(`/var/backups/visualterminal${etc}`).find((n) => n.startsWith("app.conf."));
+    assert.equal(readFileSync(`/var/backups/visualterminal${etc}/${backup}`, "utf8"), "old");
+    await waitDialogGone();
+    for (let i = 0; i < 2; i++) await click("지우기", jobs);
+  });
+
+  await test("관리자 5: 취소하거나 접속이 끊겨도 반쪽 파일이 없고 원본이 남는다", async () => {
+    const www = Number(run("id", ["-u", "www-data"]));
+    mkdirSync(site, { recursive: true });
+    chownSync(site, www, www);
+    const huge = join(tmp, "huge.bin");
+    run("truncate", ["-s", "3G", huge]);
+    const start = async (dir, replacing) => {
+      await browse(dir);
+      await drop([huge]);
+      if (replacing) await click("덮어쓰기", "dialog");
+      await waitText("dialog", "관리자 권한으로 올릴까요");
+      if (await js("return !!document.querySelector('dialog [name=sudo]')")) await type("dialog [name=sudo]", PASSWORD);
+      await click(ADMIN_UP, "dialog");
+      await waitText(jobs, "MB /");
+    };
+    const clean = (dir, left) => until(`${dir}에 찌꺼기 없음`, () =>
+      JSON.stringify(readdirSync(dir).filter((n) => n === "huge.bin" || n.startsWith(".vt-"))) === JSON.stringify(left));
+    for (const [dir, owner] of [[etc, 0], [site, www]]) {
+      for (const replacing of [false, true]) {
+        if (replacing) {
+          writeFileSync(`${dir}/huge.bin`, "원본");
+          chownSync(`${dir}/huge.bin`, owner, owner);
+        }
+        await start(dir, replacing);
+        if (dir === etc && !replacing) await shot("16-progress");
+        await click("취소", jobs);
+        await waitText(jobs, "취소됨");
+        await clean(dir, replacing ? ["huge.bin"] : []);
+        for (let i = 0; i < 2; i++) await click("지우기", jobs);
+      }
+      assert.equal(readFileSync(`${dir}/huge.bin`, "utf8"), "원본");
+      // 네트워크가 끊긴 것처럼 서버 쪽 접속을 끊는다.
+      await start(dir, true);
+      run("pkill", ["-KILL", "-u", USER, "sshd"]);
+      await clean(dir, ["huge.bin"]);
+      assert.equal(readFileSync(`${dir}/huge.bin`, "utf8"), "원본");
+      await closeApp();
+      await openApp();
+    }
+    assert.ok(readdirSync("/var/backups/visualterminal").every((n) => !n.startsWith(".vt-")));
+    rmSync(huge);
+  });
+
+  await test("관리자 6: 남의 폴더에는 폴더 주인의 권한으로 쓰고, 위험한 곳은 이유를 알려준다", async () => {
+    const www = Number(run("id", ["-u", "www-data"]));
+    mkdirSync(`${site}/rooted`, { recursive: true });
+    chownSync(site, www, www);
+    writeFileSync(join(tmp, "page.html"), "<p>");
+    writeFileSync(join(tmp, "fstab"), "broken");
+    const fstab = readFileSync("/etc/fstab", "utf8");
+    const send = async (dir, name, replacing) => {
+      await browse(dir);
+      await drop([join(tmp, name)]);
+      if (replacing) await click("덮어쓰기", "dialog");
+      await waitText("dialog", "관리자 권한으로 올릴까요");
+      if (await js("return !!document.querySelector('dialog [name=sudo]')")) await type("dialog [name=sudo]", PASSWORD);
+      await click(ADMIN_UP, "dialog");
+    };
+    await send(site, "page.html", false);
+    await until("올라감", () => existsSync(`${site}/page.html`));
+    assert.deepEqual(owned(`${site}/page.html`), [www, 0o644]);
+    await send(`${site}/rooted`, "page.html", false);
+    await waitText("dialog .failures", "안전하게 쓸 수 없어 멈췄습니다");
+    await shot("16-refused");
+    await click("닫기", "dialog");
+    assert.deepEqual(readdirSync(`${site}/rooted`), []);
+    await send("/etc", "fstab", true);
+    await waitText("dialog .failures", "앱의 편집기로 열어 고치면");
+    await click("닫기", "dialog");
+    assert.equal(readFileSync("/etc/fstab", "utf8"), fstab);
+  });
+
+  await test("관리자 8: 폴더에 쓸 수 없어도 내 파일은 올려서 덮어쓴다", async () => {
+    const mine = `${etc}/mine.txt`;
+    writeFileSync(mine, "old", { mode: 0o640 });
+    chownSync(mine, uid, uid);
+    const inode = statSync(mine).ino;
+    writeFileSync(join(tmp, "mine.txt"), "new content");
+    await browse(etc);
+    await drop([join(tmp, "mine.txt")]);
+    await click("덮어쓰기", "dialog");
+    await until("바뀜", () => readFileSync(mine, "utf8") === "new content");
+    await waitText(jobs, "완료");
+    await waitDialogGone();
+    assert.deepEqual([...owned(mine), statSync(mine).ino], [uid, 0o640, inode]);
+    assert.ok(!readdirSync(home).some((n) => n.startsWith(".vt-")));
+    cleanAdminFiles();
+    writeFileSync("/etc/sudoers.d/vt-e2e", `${USER} ALL=(ALL) NOPASSWD: ALL\n`, { mode: 0o440 });
+  });
+
   await test("편집 7: 문서는 PC 프로그램으로 열고, 저장하면 서버에 올라간다", async () => {
     asUser("cd ~/docs && echo v1 > 보고서.docx && ln -s /bin/true run.docx");
     await browse(`${home}/docs`);
@@ -2270,8 +2450,6 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
     await until("브라우저", () => readFileSync(join(tmp, "opened"), "utf8").includes(`http://127.0.0.1:${GITHUB_PORT}/login/device`));
     assert.ok(!readFileSync(join(tmp, "opened"), "utf8").includes("evil"), "GitHub가 준 주소를 열면 안 된다");
   }
-  const waitDialogGone = () => until("창 닫힘", () => js("return !document.querySelector('dialog')"));
-
   await test("동기화 1·3: 코드로 로그인하고, 암호를 정해 암호화한 목록만 올린다", async () => {
     if (existsSync(data)) { await closeApp(); renameSync(data, `${data}-before`); await openApp(); }
     pc_ = "a";

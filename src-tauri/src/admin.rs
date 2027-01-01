@@ -16,18 +16,10 @@ const READ: &str = r#"[ -f "$1" ] || exit 40
 [ "$(stat -c %s -- "$1")" -le "$2" ] || exit 44
 exec cat -- "$1""#;
 
-/// $1 경로, $2 열었을 때의 해시(비교하지 않으면 -), $3 새 내용의 해시, $4 구분 줄, $5 검사 여부
-///
-/// - sudo가 비밀번호를 읽지 않는 서버에서는 비밀번호 줄이 그대로 남으므로 구분 줄까지 버린다.
-/// - 새 내용은 root만 볼 수 있는 곳에 먼저 다 받아서 확인한다.
-/// - 백업은 다른 폴더에 둔다. sites-enabled나 sudoers.d처럼 폴더 안의 파일을 모두 읽는 곳이 있다.
-/// - root로 바꿔치기하는 것은 그 폴더를 root와 접속한 사용자만 바꿀 수 있을 때뿐이다(safe).
-///   그 밖의 폴더에서는 root를 내려놓고 파일 주인의 권한으로 제자리에 쓴다(as).
-const WRITE: &str = r#"set -eu
-umask 077
-while IFS= read -r line; do [ "$line" != "$4" ] || break; done
-[ -f "$1" ] && [ ! -L "$1" ] || exit 40
-me=${SUDO_UID:-0} mine=
+/// safe $1: $1이 든 폴더와 그 상위 폴더를 root와 접속한 사용자만 바꿀 수 있는지 본다.
+macro_rules! safe_folder {
+    () => {
+        r#"me=${SUDO_UID:-0} mine=
 [ "$(id -un -- "$me")" != "$(id -gn -- "$me")" ] || mine=$(id -g -- "$me")
 safe() {
   dir=$1
@@ -40,7 +32,23 @@ safe() {
     [ $((0$3 & 020)) = 0 ] || [ "$2" = "$mine" ] || return 1
   done
 }
-as() { "$@"; }
+"#
+    };
+}
+pub(crate) use safe_folder;
+
+/// $1 경로, $2 열었을 때의 해시(비교하지 않으면 -), $3 새 내용의 해시, $4 구분 줄, $5 검사 여부
+///
+/// - sudo가 비밀번호를 읽지 않는 서버에서는 비밀번호 줄이 그대로 남으므로 구분 줄까지 버린다.
+/// - 새 내용은 root만 볼 수 있는 곳에 먼저 다 받아서 확인한다.
+/// - 백업은 다른 폴더에 둔다. sites-enabled나 sudoers.d처럼 폴더 안의 파일을 모두 읽는 곳이 있다.
+/// - root로 바꿔치기하는 것은 그 폴더를 root와 접속한 사용자만 바꿀 수 있을 때뿐이다(safe).
+///   그 밖의 폴더에서는 root를 내려놓고 파일 주인의 권한으로 제자리에 쓴다(as).
+const WRITE: &str = concat!(r#"set -eu
+umask 077
+while IFS= read -r line; do [ "$line" != "$4" ] || break; done
+[ -f "$1" ] && [ ! -L "$1" ] || exit 40
+"#, safe_folder!(), r#"as() { "$@"; }
 if safe "$1"; then safe=yes; else
   safe=no
   owner=$(stat -c %u -- "$1") group=$(stat -c %g -- "$1")
@@ -76,9 +84,9 @@ else
   as cat -- "$1" > "$backup"
   put "$1" < "$stage" && [ "$(as cat -- "$1" | hash)" = "$3" ] || { put "$1" < "$backup" || :; exit 47; }
 fi
-printf %s "$backup""#;
+printf %s "$backup""#);
 
-fn command(script: &str, args: &[&str]) -> String {
+pub fn command(script: &str, args: &[&str]) -> String {
     // -k: 서버에 sudo 인증을 남기지 않는다. 같은 계정의 다른 프로그램이 이어서 쓰지 못한다.
     let mut command = format!("env LC_ALL=C sudo -k -S -p '' -- sh -c {} sh", shell_quote(script));
     for arg in args {
@@ -88,7 +96,7 @@ fn command(script: &str, args: &[&str]) -> String {
     command
 }
 
-fn locked() -> AppError {
+pub fn locked() -> AppError {
     AppError::new("locked", "sudo 비밀번호가 필요합니다.")
 }
 
@@ -124,7 +132,7 @@ async fn run(server: &Lease, password: &str, script: &str, args: &[&str], input:
     server.run(&command(script, args), &stdin, MAX_TEXT as usize + 1).await
 }
 
-fn refused(detail: &str) -> bool {
+pub fn refused(detail: &str) -> bool {
     ["ncorrect", "no password", "try again"].iter().any(|s| detail.contains(s))
 }
 

@@ -4,6 +4,7 @@
 //! 원래 있던 파일은 그대로 남는다.
 
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
@@ -17,7 +18,12 @@ use russh_sftp::{
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::error::{AppError, Result};
+use crate::{
+    admin_files,
+    error::{AppError, Result},
+    ops,
+    session::Lease,
+};
 
 const CHUNK: usize = 128 * 1024;
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
@@ -57,7 +63,15 @@ pub struct Outcome {
 #[derive(Debug, Serialize)]
 pub struct Failure {
     pub name: String,
+    /// 화면이 관리자 권한으로 다시 할지 물을 때 본다.
+    pub code: &'static str,
     pub message: String,
+}
+
+impl Failure {
+    pub fn new(name: impl Into<String>, e: AppError) -> Self {
+        Self { name: name.into(), code: e.code, message: e.message }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -117,7 +131,7 @@ pub fn local_error(e: std::io::Error) -> AppError {
     use std::io::ErrorKind::*;
     match e.kind() {
         StorageFull => AppError::new("full", "내 PC의 디스크가 가득 찼습니다."),
-        PermissionDenied => AppError::new("denied", "내 PC에서 이 파일을 읽거나 쓸 권한이 없습니다."),
+        PermissionDenied => AppError::new("local", "내 PC에서 이 파일을 읽거나 쓸 권한이 없습니다."),
         NotFound => AppError::new("missing", "내 PC에서 파일을 찾을 수 없습니다."),
         _ => failed(format!("내 PC에서 파일을 처리하지 못했습니다. ({e})")),
     }
@@ -227,7 +241,7 @@ pub async fn delete(sftp: &SftpSession, dir: &str, names: &[String]) -> Result<O
         match delete_one(sftp, join(&dir.into(), check_name(name)?.as_bytes())).await {
             Ok(count) => outcome.files += count,
             Err(e) if e.code == "lost" => return Err(e),
-            Err(e) => outcome.failed.push(Failure { name: name.clone(), message: e.message }),
+            Err(e) => outcome.failed.push(Failure::new(name, e)),
         }
     }
     Ok(outcome)
@@ -336,7 +350,7 @@ impl<'a> Control<'a> {
         Self { cancel, report, progress, reported: Instant::now() }
     }
 
-    fn check(&self) -> Result<()> {
+    pub fn check(&self) -> Result<()> {
         if self.cancel.load(Ordering::Relaxed) {
             return Err(AppError::new("cancelled", "취소했습니다."));
         }
@@ -348,7 +362,7 @@ impl<'a> Control<'a> {
         (self.report)(self.progress.clone());
     }
 
-    fn advance(&mut self, bytes: u64) {
+    pub fn advance(&mut self, bytes: u64) {
         self.progress.done += bytes;
         if self.reported.elapsed() >= PROGRESS_EVERY {
             self.reported = Instant::now();
@@ -401,8 +415,8 @@ macro_rules! run_items {
                     break;
                 }
                 Err(e) => {
-                    let stop = ["lost", "full"].contains(&e.code);
-                    $outcome.failed.push(Failure { name: $item.label.clone(), message: e.message });
+                    let stop = ["lost", "full", "locked"].contains(&e.code);
+                    $outcome.failed.push(Failure::new(&$item.label, e));
                     if stop {
                         break;
                     }
@@ -413,20 +427,33 @@ macro_rules! run_items {
     };
 }
 
+pub struct UploadOptions {
+    pub overwrite: bool,
+    /// 있으면 이 이름들만 관리자 권한으로 올린다. 앞서 권한이 없어 실패한 것들이다.
+    pub admin: Option<Vec<String>>,
+}
+
 pub async fn upload(
+    server: &Lease,
     sftp: &SftpSession,
     locals: Vec<PathBuf>,
     dir: &str,
-    overwrite: bool,
+    UploadOptions { overwrite, admin }: UploadOptions,
     mut control: Control<'_>,
 ) -> Result<Outcome> {
     let dir: SftpString = dir.into();
     let mut outcome = Outcome::default();
     let root = dir.clone();
-    let (items, skipped) = tokio::task::spawn_blocking(move || walk_local(locals, &root))
+    let (mut items, skipped) = tokio::task::spawn_blocking(move || walk_local(locals, &root))
         .await
         .map_err(|e| failed(e.to_string()))?;
-    outcome.failed = skipped;
+    if let Some(only) = &admin {
+        admin_files::ready(server)?;
+        let only: HashSet<_> = only.iter().collect();
+        items.retain(|item| only.contains(&item.label));
+    } else {
+        outcome.failed = skipped;
+    }
     control.progress.total = items.iter().map(|i| i.size).sum();
     if let Ok(Some(fs)) = sftp.fs_info(&dir).await {
         let free = fs.blocks_avail.saturating_mul(fs.fragment_size);
@@ -437,7 +464,11 @@ pub async fn upload(
             )));
         }
     }
-    run_items!(&items, outcome, control, item => upload_item(sftp, item, overwrite, &mut control));
+    if admin.is_some() {
+        run_items!(&items, outcome, control, item => admin_item(server, sftp, item, overwrite, &mut control));
+    } else {
+        run_items!(&items, outcome, control, item => upload_item(server, sftp, item, overwrite, &mut control));
+    }
     Ok(outcome)
 }
 
@@ -447,7 +478,7 @@ fn walk_local(roots: Vec<PathBuf>, dir: &SftpString) -> (Vec<Item<PathBuf, SftpS
     let mut pending: Vec<_> = roots.into_iter().rev().map(|p| (p, dir.clone(), String::new())).collect();
     while let Some((from, dir, parent)) = pending.pop() {
         let mut skip = |message: String| {
-            skipped.push(Failure { name: from.display().to_string(), message });
+            skipped.push(Failure::new(from.display().to_string(), AppError::new("local", message)));
         };
         let Some(name) = from.file_name().and_then(|n| n.to_str()) else {
             skip("파일 이름을 읽을 수 없습니다.".into());
@@ -476,7 +507,48 @@ fn walk_local(roots: Vec<PathBuf>, dir: &SftpString) -> (Vec<Item<PathBuf, SftpS
     (items, skipped)
 }
 
+async fn admin_item(
+    server: &Lease,
+    sftp: &SftpSession,
+    item: &Item<PathBuf, SftpString>,
+    overwrite: bool,
+    control: &mut Control<'_>,
+) -> Result<()> {
+    control.check()?;
+    control.start_file(&item.label);
+    let mut target = item.to.clone();
+    // 접속한 사용자가 볼 수 없는 것은 서버의 스크립트가 root로 확인한다.
+    if let Ok(Some(existing)) = lstat(sftp, &target).await {
+        if existing.is_symlink() {
+            target = sftp.canonicalize(&target).await.map_err(explain)?;
+        }
+    }
+    let path = utf8(&target)?;
+    if item.is_dir {
+        return match admin_files::make_dir(server, path).await {
+            Err(e) if e.code == "folder" => Ok(()),
+            result => result,
+        };
+    }
+    let source = tokio::fs::File::open(&item.from).await.map_err(local_error)?;
+    admin_files::upload(server, path, source, overwrite, control).await
+}
+
+fn utf8(path: &SftpString) -> Result<&str> {
+    std::str::from_utf8(path.as_bytes()).map_err(|_| failed("경로에 읽을 수 없는 글자가 있어 처리할 수 없습니다."))
+}
+
+/// $1 대상, $2 다 올린 임시 파일. 폴더에는 쓸 수 없고 파일에만 쓸 수 있을 때 제자리에서 내용을 바꾼다.
+const FILL: &str = r#"umask 077
+target=$1 part=$2
+trap 'rm -f -- "$part" "$part.old"' EXIT
+trap 'exit 1' HUP INT TERM
+cat -- "$target" > "$part.old" || exit 1
+put() { dd if="$1" of="$target" bs=1M conv=nocreat oflag=nofollow status=none; }
+put "$part" && cmp -s -- "$part" "$target" || { put "$part.old" || exit 48; exit 47; }"#;
+
 async fn upload_item(
+    server: &Lease,
     sftp: &SftpSession,
     item: &Item<PathBuf, SftpString>,
     overwrite: bool,
@@ -505,12 +577,23 @@ async fn upload_item(
     }
 
     let mut source = tokio::fs::File::open(&item.from).await.map_err(local_error)?;
-    let part = join(&parent(&target), format!(".vt-{}.part", uuid::Uuid::new_v4().simple()).as_bytes());
+    let part_name = format!(".vt-{}.part", uuid::Uuid::new_v4().simple());
+    let mut part = join(&parent(&target), part_name.as_bytes());
     // 비공개 파일을 바꾸는 중에 남이 임시 파일을 읽지 못하게, 다 쓴 뒤에 원래 권한을 준다.
     let private = FileAttributes { permissions: Some(0o600), ..FileAttributes::empty() };
     let attributes = if existing.is_some() { private } else { FileAttributes::empty() };
     let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
-    let mut file = sftp.open_with_flags_and_attributes(&part, flags, attributes).await.map_err(explain)?;
+    let mut in_place = false;
+    let mut file = match sftp.open_with_flags_and_attributes(&part, flags, attributes.clone()).await {
+        Err(e) if existing.is_some() && status(&e) == Some(StatusCode::PermissionDenied) => {
+            // 폴더에는 쓸 수 없어도 파일이 내 것일 수 있다. 홈 폴더에 다 올린 뒤 제자리에 쓴다.
+            drop(sftp.open_with_flags(&target, OpenFlags::WRITE).await.map_err(explain)?);
+            in_place = true;
+            part = join(&sftp.canonicalize(".").await.map_err(explain)?, part_name.as_bytes());
+            sftp.open_with_flags_and_attributes(&part, flags, attributes).await.map_err(explain)?
+        }
+        opened => opened.map_err(explain)?,
+    };
 
     let result = async {
         match copy(&mut source, &mut file, control).await {
@@ -519,13 +602,24 @@ async fn upload_item(
             Err(CopyError::Read(e)) => return Err(local_error(e)),
             Err(CopyError::Write(e)) => return Err(write_error(sftp, &target, e).await),
         }
-        if let Some(mode) = existing.as_ref().and_then(|old| old.permissions) {
+        if let Some(mode) = existing.as_ref().filter(|_| !in_place).and_then(|old| old.permissions) {
             // 이름이 아니라 열어 둔 파일에 준다. 남이 바꿀 수 있는 폴더에서는 이름이 다른 파일을 가리킬 수 있다.
             let mode = FileAttributes { permissions: Some(mode & 0o7777), ..FileAttributes::empty() };
             file.set_metadata(mode).await.map_err(explain)?;
         }
         if let Err(e) = file.shutdown().await {
             return Err(write_error(sftp, &target, e).await);
+        }
+        if in_place {
+            let command = ops::script(FILL, &[utf8(&target)?, utf8(&part)?]);
+            let output = server.run_with(&command, &b""[..], 1 << 16, None, None).await?;
+            return match output.status {
+                Some(0) => Ok(()),
+                Some(47) => Err(failed("파일에 쓰지 못해 원래 내용으로 되돌렸습니다. 서버의 남은 디스크 공간을 확인해 주세요.")),
+                Some(48) => Err(failed("파일에 쓰지 못했고 원래 내용도 되돌리지 못했습니다. 서버의 파일이 잘렸을 수 있으니 확인한 뒤 다시 올려 주세요.")),
+                None => Err(AppError::new("lost", "서버와의 연결이 끊어졌습니다.")),
+                _ => Err(ops::failure(&output)),
+            };
         }
         if existing.is_none() {
             // 그사이 같은 이름이 생겼으면 서버가 거절한다.
@@ -583,7 +677,7 @@ async fn walk_remote(
         let name = local_name(&from.as_bytes()[slash..]);
         let label = format!("{parent}{name}");
         let to = dir.join(&name);
-        let mut skip = |message: String| outcome.failed.push(Failure { name: label.clone(), message });
+        let mut skip = |message: String| outcome.failed.push(Failure::new(&label, failed(message)));
         let stat = async {
             let is_link = sftp.symlink_metadata(&from).await?.is_symlink();
             Ok::<_, SftpError>((is_link, sftp.metadata(&from).await?))
@@ -679,6 +773,13 @@ mod tests {
         let mut mark = done.into_os_string();
         mark.push(":Zone.Identifier");
         assert!(std::fs::read_to_string(mark).unwrap().contains("ZoneId=3"));
+    }
+
+    #[test]
+    fn a_file_blocked_by_this_pc_is_not_mistaken_for_the_server() {
+        let e = local_error(std::io::ErrorKind::PermissionDenied.into());
+        assert_eq!(e.code, "local");
+        assert!(e.message.starts_with("내 PC에서"));
     }
 
     #[test]

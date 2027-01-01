@@ -112,7 +112,7 @@ pub async fn put(sftp: &SftpSession, dir: &str, names: &[String], now: &str) -> 
         match put_one(sftp, &trash, &join(&dir.into(), check_name(name)?.as_bytes()), name, now).await {
             Ok(()) => outcome.files += 1,
             Err(e) if e.code == "lost" => return Err(e),
-            Err(e) => outcome.failed.push(Failure { name: name.clone(), message: e.message }),
+            Err(e) => outcome.failed.push(Failure::new(name, e)),
         }
     }
     Ok(outcome)
@@ -202,7 +202,7 @@ pub async fn restore(sftp: &SftpSession, ids: &[String]) -> Result<Outcome> {
         match result.await {
             Ok(()) => outcome.files += 1,
             Err(e) if e.code == "lost" => return Err(e),
-            Err(e) => outcome.failed.push(Failure { name: id.clone(), message: e.message }),
+            Err(e) => outcome.failed.push(Failure::new(id, e)),
         }
     }
     Ok(outcome)
@@ -227,7 +227,7 @@ pub async fn erase(sftp: &SftpSession, ids: &[String]) -> Result<Outcome> {
                 outcome.files += 1;
             }
             Err(e) if e.code == "lost" => return Err(e),
-            Err(e) => outcome.failed.push(Failure { name: id.clone(), message: e.message }),
+            Err(e) => outcome.failed.push(Failure::new(id, e)),
         }
     }
     Ok(outcome)

@@ -78,7 +78,7 @@ export class TerminalTab implements Tab {
 
     const terminal = el("div", { className: "screen" });
     this.banner.setAttribute("role", "status");
-    this.files = new Explorer(host.id, (path) => actions.openFile(this.host, path), (on) => this.setWide(on));
+    this.files = new Explorer(host.id, () => this.host.user, (path) => actions.openFile(this.host, path), (on) => this.setWide(on));
     const typeInTerminal = (text: string) => {
       this.term.paste(text);
       this.term.focus();
