@@ -185,6 +185,8 @@ function openSettings(first: AiState, subscribe: (show: (state: AiState) => void
     work().catch((e) => {
       error.textContent = toAppError(e).message;
       if (latest) show(latest);
+      // 서버가 많아 아래로 내려 둔 창에서도 이유가 보이게 한다.
+      error.scrollIntoView({ block: "nearest" });
     });
   };
   on.addEventListener("change", () => change(() => api.aiEnable(on.checked)));

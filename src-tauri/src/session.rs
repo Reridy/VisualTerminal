@@ -110,7 +110,7 @@ impl Lease {
 
     /// 터미널과 별개로 명령 하나를 실행하고 끝날 때까지 기다린다.
     pub async fn exec(&self, command: &str) -> Result<Output> {
-        let RawOutput { status, stdout, stderr } = self.run(command, b"", EXEC_MAX_OUTPUT).await?;
+        let RawOutput { status, stdout, stderr, .. } = self.run(command, b"", EXEC_MAX_OUTPUT).await?;
         Ok(Output { status, stdout: String::from_utf8_lossy(&stdout).into_owned(), stderr })
     }
 
@@ -140,17 +140,20 @@ impl Lease {
             };
             let read = async {
                 let (mut status, mut stdout, mut stderr) = (None, vec![], vec![]);
+                let (mut stdout_rest, mut stderr_rest) = (Rest::default(), Rest::default());
                 while let Some(msg) = reader.wait().await {
                     match msg {
                         ChannelMsg::Data { data } if stdout.len() < max => stdout.extend_from_slice(&data),
                         ChannelMsg::ExtendedData { data, .. } if stderr.len() < EXEC_MAX_OUTPUT => {
                             stderr.extend_from_slice(&data)
                         }
+                        ChannelMsg::Data { data } => stdout_rest.push(&data),
+                        ChannelMsg::ExtendedData { data, .. } => stderr_rest.push(&data),
                         ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
                         _ => {}
                     }
                 }
-                RawOutput { status, stdout, stderr: String::from_utf8_lossy(&stderr).into_owned() }
+                RawOutput { status, stdout, stderr: String::from_utf8_lossy(&stderr).into_owned(), stdout_rest, stderr_rest }
             };
             let stop = async {
                 let Some(cancel) = cancel else { return std::future::pending().await };
@@ -187,10 +190,35 @@ impl Drop for Lease {
     }
 }
 
+#[derive(Default)]
 pub struct RawOutput {
     pub status: Option<u32>,
     pub stdout: Vec<u8>,
     pub stderr: String,
+    /// 정한 양을 넘은 출력
+    pub stdout_rest: Rest,
+    pub stderr_rest: Rest,
+}
+
+/// 정한 양을 넘은 출력은 끝부분만 남긴다. 오류는 대개 끝에 있다.
+#[derive(Default)]
+pub struct Rest {
+    pub tail: Vec<u8>,
+    /// tail에도 남기지 않고 버린 바이트
+    pub dropped: usize,
+}
+
+impl Rest {
+    const KEEP: usize = 64 << 10;
+
+    fn push(&mut self, data: &[u8]) {
+        self.tail.extend_from_slice(data);
+        if self.tail.len() > 2 * Self::KEEP {
+            let extra = self.tail.len() - Self::KEEP;
+            self.tail.drain(..extra);
+            self.dropped += extra;
+        }
+    }
 }
 
 /// 터미널 없이 실행한 명령의 결과

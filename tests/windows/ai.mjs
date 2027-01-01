@@ -36,11 +36,19 @@ const app = spawn(join(dir, main), { stdio: "ignore" });
 try {
   // 앱이 켜지면 확인 창을 띄우고 기다리므로 답이 오지 않는다. 앱을 끄면 연결이 끊겼다고 답한다.
   let call;
-  for (let i = 0; ; i++) {
+  const start = Date.now();
+  for (;;) {
     call = ai.call("list_servers");
     const early = await Promise.race([call, sleep(3000)]);
     if (!early) break;
-    assert.ok(i < 20 && early.text.includes("VisualTerminal을 켜고"), early.text);
+    assert.ok(early.text.includes("VisualTerminal을 켜고"), early.text);
+    // 새 환경에서는 WebView2가 처음 켜지는 데 오래 걸린다.
+    if (Date.now() - start > 90_000) {
+      console.log("실행 파일:", main, "종료 코드:", app.exitCode, "설정 폴더:", readdirSync(data));
+      console.log(execFileSync("powershell", ["-NoProfile", "-Command",
+        "Get-Process | Where-Object Name -match 'visual|vt-|webview' | Format-Table Name,Id,MainWindowTitle,Path | Out-String -Width 200; [IO.Directory]::GetFiles('\\\\.\\pipe\\') -match 'visual'; Get-WinEvent -FilterHashtable @{LogName='Application';Level=2} -MaxEvents 3 -ErrorAction SilentlyContinue | Format-List TimeCreated,Message"], { encoding: "utf8" }));
+      assert.fail("앱이 90초 안에 통로를 열지 않았습니다");
+    }
     await sleep(1000);
   }
   app.kill();

@@ -129,6 +129,7 @@ async function click(label, scope = "body") {
 }
 async function type(css, value) {
   const id = await until(css, () => find(css));
+  await js("document.querySelector(arguments[0]).scrollIntoView({ block: 'nearest' })", css);
   await s("POST", `/element/${id}/clear`, {});
   await s("POST", `/element/${id}/value`, { text: value });
 }
@@ -2520,6 +2521,7 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
     };
     await add("/");
     await waitText(`${aiSettings} .error`, "서버 전체(/)는 허용할 수 없습니다");
+    assert.ok(await js("const e = document.querySelector(arguments[0]).getBoundingClientRect(), d = document.querySelector(arguments[1]).getBoundingClientRect(); return e.top >= d.top && e.bottom <= d.bottom", `${aiSettings} .error`, aiSettings), "거절한 이유가 보여야 한다");
     await add(box);
     await waitText(`${aiSettings} .ai-folder`, box);
     await shot("16-settings");
@@ -2629,8 +2631,10 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
     assert.equal(lastLog().result, "성공 (앱에서 확인하지 않음)");
     assert.match((await command("sudo id")).text, /관리자 권한/);
 
-    const big = (await command("seq 1 200000")).text;
-    assert.ok(big.length < 60000 && /가운데 \d+바이트를 뺐습니다/.test(big) && big.includes("\n200000\n"));
+    // 실제로는 6.9MB다. 뺀 양과 끝부분이 맞아야 한다.
+    const big = (await command("seq 1 1000000")).text;
+    const [, cut] = big.match(/가운데 (\d+)바이트를 뺐습니다/);
+    assert.ok(big.length < 60000 && Math.abs(Number(cut) - (6888896 - 40000)) < 10 && big.includes("\n1000000\n"), `${big.length} ${cut} ${big.slice(-100)}`);
 
     const running = () => { try { return run("pgrep", ["-u", USER, "-f", "sleep 98765"]).trim(); } catch { return ""; } };
     let call = command("sleep 98765 & sleep 98765; echo 끝");

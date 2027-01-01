@@ -10,7 +10,7 @@ use crate::{
     files::{failed, turns_text},
     ops::script,
     packages,
-    session::{Lease, RawOutput},
+    session::{Lease, RawOutput, Rest},
 };
 
 /// 파일을 한 번에 읽는 양
@@ -47,11 +47,21 @@ pub fn clean(text: &str, max: usize) -> String {
 
 /// 가운데를 빼서 max 바이트 안팎으로 줄인다. 오류는 대개 끝에 있어 앞과 뒤를 모두 남긴다.
 fn clip(text: &str, max: usize) -> String {
+    cut(text, max, 0)
+}
+
+/// 이미 버린 바이트가 있으면 뺀 양에 더해 알린다.
+fn cut(text: &str, max: usize, dropped: usize) -> String {
     if text.len() <= max {
         return text.to_owned();
     }
     let (head, tail) = (text.floor_char_boundary(max / 2), text.ceil_char_boundary(text.len() - max / 2));
-    format!("{}\n\n[… 너무 길어 가운데 {}바이트를 뺐습니다 …]\n\n{}", &text[..head], tail - head, &text[tail..])
+    format!("{}\n\n[… 너무 길어 가운데 {}바이트를 뺐습니다 …]\n\n{}", &text[..head], tail - head + dropped, &text[tail..])
+}
+
+/// 앞부분과, 정한 양을 넘어 끝만 남긴 부분을 합쳐 줄인다.
+fn join(start: &[u8], rest: &Rest, max: usize) -> String {
+    cut(&String::from_utf8_lossy(&[start, &rest.tail].concat()), max, rest.dropped)
 }
 
 /// 어떤 결과에든 개인 키가 섞여 있으면 가린다.
@@ -436,8 +446,8 @@ pub async fn run(server: &Lease, command: &str, stop: &AtomicBool) -> Result<Ran
             None => ("명령이 신호를 받아 끝났거나 연결이 끊겼습니다.".to_owned(), "결과를 알 수 없음".to_owned()),
         }
     };
-    let stdout = clip(&String::from_utf8_lossy(&output.stdout), MAX_STDOUT);
-    let stderr = clip(&output.stderr, MAX_STDERR);
+    let stdout = join(&output.stdout, &output.stdout_rest, MAX_STDOUT);
+    let stderr = join(output.stderr.as_bytes(), &output.stderr_rest, MAX_STDERR);
     Ok(Ran { text: format!("{head}\n\n[표준 출력]\n{stdout}\n\n[오류 출력]\n{stderr}"), result })
 }
 
@@ -460,13 +470,13 @@ mod tests {
     #[test]
     fn what_was_really_opened_decides() {
         let output = |real: &str| RawOutput {
-            status: Some(0), stdout: format!("/mnt/real\0\0{real}\0rest").into_bytes(), stderr: String::new(),
+            status: Some(0), stdout: format!("/mnt/real\0\0{real}\0rest").into_bytes(), ..Default::default()
         };
         assert_eq!(confirm(&output("/mnt/real/a")).unwrap(), ("/mnt/real/a".to_owned(), &b"rest"[..]));
         assert!(confirm(&output("/etc/passwd")).is_err());
         assert!(confirm(&output("/mnt/real/id_rsa")).is_err());
         // 허용한 폴더가 서버 전체를 가리키는 링크로 바뀌어도 열리지 않는다.
-        let all = RawOutput { status: Some(0), stdout: b"/\0\0/etc/passwd\0x".to_vec(), stderr: String::new() };
+        let all = RawOutput { status: Some(0), stdout: b"/\0\0/etc/passwd\0x".to_vec(), ..Default::default() };
         assert!(confirm(&all).is_err());
     }
 
