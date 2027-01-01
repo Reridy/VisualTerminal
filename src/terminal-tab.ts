@@ -2,7 +2,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import { api, toAppError, type AppError, type Host, type Screen, type TerminalHandlers } from "./api";
 import type { Tab } from "./document-tab";
-import { button, confirmDanger, el, notify, showDialog } from "./dom";
+import { button, confirmDanger, el, notify, showDialog, showMenu } from "./dom";
 import { Explorer } from "./explorer";
 import { installKey } from "./keys";
 import { MonitorPane } from "./monitor-pane";
@@ -50,6 +50,8 @@ export class TerminalTab implements Tab {
   private active = false;
   private pendingInput = "";
   private sending = false;
+  /** 지금 누르고 있는 Ctrl+C가 복사인지 */
+  private copying = false;
 
   constructor(
     private host: Host,
@@ -125,6 +127,11 @@ export class TerminalTab implements Tab {
         e.preventDefault();
         e.stopPropagation();
         void this.paste(e.clipboardData?.getData("text/plain") ?? "");
+      }, true);
+      terminal.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.openMenu(e);
       }, true);
       this.fit();
       void this.connect();
@@ -214,16 +221,52 @@ export class TerminalTab implements Tab {
     if (this.term.element?.offsetParent) this.fitAddon.fit();
   }
 
-  /** Ctrl+C는 터미널의 중단 신호라서, 복사·붙여넣기는 Ctrl+Shift+C / V를 쓴다. */
+  /**
+   * 고른 글자가 있을 때만 Ctrl+C로 복사하고, 없으면 중단 신호를 보낸다(Windows 터미널과 같다).
+   * Ctrl+Shift+C / V도 쓸 수 있다.
+   */
   private handleShortcut(e: KeyboardEvent) {
-    if (e.type !== "keydown" || !e.ctrlKey || !e.shiftKey) return true;
+    if (e.type !== "keydown" || !e.ctrlKey || e.altKey || e.metaKey) return true;
     if (e.code === "KeyC") {
+      // 복사하면 선택이 풀리므로, 키를 누르고 있을 때 이어지는 반복 입력이 중단 신호가 되지 않게 한다.
+      if (!e.repeat) this.copying = this.term.hasSelection();
+      if (!this.copying && !e.shiftKey) return true;
       e.preventDefault();
-      if (this.term.hasSelection()) void navigator.clipboard.writeText(this.term.getSelection());
+      if (!e.repeat) void this.copy();
       return false;
     }
-    // 브라우저의 기본 붙여넣기가 실행되면 xterm이 paste 이벤트로 받는다.
+    // xterm이 처리하지 않으면 웹뷰의 기본 붙여넣기가 실행되어 paste 이벤트로 받는다.
     return e.code !== "KeyV";
+  }
+
+  private async copy() {
+    const text = this.term.getSelection();
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      this.term.clearSelection();
+    } catch (e) {
+      await notify("복사하지 못했습니다", `클립보드에 쓰지 못했습니다. (${toAppError(e).message})`);
+    }
+  }
+
+  private openMenu(e: MouseEvent) {
+    this.term.focus();
+    showMenu(e.clientX, e.clientY, [
+      { label: "복사", hint: "Ctrl+C", disabled: !this.term.hasSelection(), run: () => void this.copy() },
+      { label: "붙여넣기", hint: "Ctrl+V", disabled: !this.sessionId, run: () => void this.pasteFromClipboard() },
+      null,
+      { label: "모두 선택", run: () => this.term.selectAll() },
+    ]);
+  }
+
+  /** 웹뷰가 클립보드를 읽으면 권한을 물을 수 있어, 메뉴에서는 앱이 대신 읽는다. */
+  private async pasteFromClipboard() {
+    try {
+      await this.paste(await api.readClipboardText());
+    } catch (e) {
+      await notify("붙여넣지 못했습니다", toAppError(e).message);
+    }
   }
 
   /** 복사한 글에 숨은 제어 문자를 지우고, 여러 줄이면 바로 실행될 수 있으므로 먼저 보여준다. */

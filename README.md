@@ -9,7 +9,9 @@ Ubuntu/Debian 서버에 SSH로 접속하고, 화면으로 편하게 다루기 �
 
 코드 서명이 없어서 Windows SmartScreen 경고가 뜰 수 있다.
 
-터미널 복사는 `Ctrl+Shift+C`, 붙여넣기는 `Ctrl+Shift+V`.
+터미널에서 글자를 고르고 `Ctrl+C`를 누르면 복사, `Ctrl+V`는 붙여넣기다. 오른쪽 클릭 메뉴와 `Ctrl+Shift+C`, `Ctrl+Shift+V`도 된다.
+고른 글자가 없을 때의 `Ctrl+C`는 실행 중인 명령을 중단한다. `Ctrl+V`를 쓰는 vim의 블록 선택은 `Ctrl+Q`로 한다.
+마우스를 직접 쓰는 프로그램(htop, 마우스를 켠 vim 등)에서는 `Shift`를 누른 채 끌어야 글자가 골라진다.
 
 ## 여러 PC에서 같은 서버 목록 쓰기
 1. GitHub에 목록만 둘 **비공개** 저장소를 만든다.

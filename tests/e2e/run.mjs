@@ -198,7 +198,7 @@ const waitTransfer = async (part, timeout = 30000) => {
 
 // ---------- 시험 ----------
 const results = [];
-// E2E_ONLY=편집 처럼 주면 이름이 맞는 시험만 한다. 앞선 시험에 기대지 않는 묶음(탐색, 화면, 편집, 시스템, 앱, 동기화)에만 쓸 수 있다.
+// E2E_ONLY=편집 처럼 주면 이름이 맞는 시험만 한다. 앞선 시험에 기대지 않는 묶음(탐색, 터미널, 화면, 편집, 시스템, 앱, 동기화)에만 쓸 수 있다.
 const only = process.env.E2E_ONLY;
 async function test(name, fn) {
   if (only && !name.match(only)) return;
@@ -912,6 +912,77 @@ try {
     await s("POST", "/actions", { actions: [{ type: "pointer", id: "mouse", actions: [{ type: "pointerUp", button: 0 }] }] });
     if (held) await s("POST", "/actions", { actions: [{ type: "key", id: "kb", actions: [{ type: "keyUp", value: held }] }] });
   }
+
+  await test("터미널: Ctrl+C·Ctrl+V와 오른쪽 클릭 메뉴로 복사하고 붙여넣는다", async () => {
+    const setClip = (value) => run("xclip", ["-selection", "clipboard"], { input: value, stdio: ["pipe", "ignore", "ignore"] });
+    const getClip = () => {
+      try { return run("timeout", ["2", "xclip", "-selection", "clipboard", "-o"], { stdio: ["ignore", "pipe", "ignore"] }); } catch { return ""; }
+    };
+    const rowOf = (part) => js("return [...document.querySelectorAll('.panel:not([hidden]) .xterm-rows > div')].findLast(r => r.textContent.replaceAll('\u00a0', ' ').includes(arguments[0]))", part);
+    /** 마우스로 그 줄을 끝까지 끌어서 고른다. */
+    const selectRow = async (part) => {
+      const { x, y, width } = await js("const r = arguments[0].getBoundingClientRect(); return { x: Math.round(r.x), y: Math.round(r.y + r.height / 2), width: Math.round(r.width) }", await rowOf(part));
+      await s("POST", "/actions", { actions: [{ type: "pointer", id: "mouse", actions: [
+        { type: "pointerMove", x: x + 1, y }, { type: "pointerDown", button: 0 },
+        { type: "pointerMove", x: x + width - 20, y, duration: 100 }, { type: "pointerUp", button: 0 },
+      ] }] });
+    };
+    const menuAt = (row) => js(`const r = arguments[0].getBoundingClientRect();
+      arguments[0].dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, clientX: r.x + 60, clientY: r.y + 8 }))`, row);
+    const menuState = () => js("return Object.fromEntries([...document.querySelectorAll('.menu button')].map(b => [b.querySelector('span').textContent, !b.disabled]))");
+
+    await browse(home);
+    await ctrl("c");
+    await keys("clear; echo copy-$((40+2))\n");
+    await waitScreen("copy-42");
+
+    await selectRow("copy-42");
+    await ctrl("c");
+    await until("Ctrl+C로 복사", () => getClip().trim() === "copy-42");
+    assert.ok(!(await screen()).includes("^C"), "고른 글자가 있으면 중단 신호를 보내지 않는다");
+
+    // 고른 글자가 없으면 지금까지처럼 중단한다. 복사한 글은 그대로다.
+    await keys("sleep 300\n");
+    await until("sleep 실행", () => run("pgrep", ["-u", USER, "-x", "sleep"]).trim());
+    await ctrl("c");
+    await waitScreen("^C");
+    await until("sleep 중단", () => { try { run("pgrep", ["-u", USER, "-x", "sleep"]); return false; } catch { return true; } });
+    assert.equal(getClip().trim(), "copy-42");
+
+    setClip("echo 붙여-$((50+1))");
+    await ctrl("v");
+    await waitScreen("$ echo 붙여-$((50+1))");
+    await keys("\n");
+    await waitScreen("붙여-51");
+    assert.equal((await screen()).split("$((50+1))").length, 2, "한 번만 붙여넣어야 한다");
+
+    await selectRow("붙여-51");
+    await menuAt(await rowOf("붙여-51"));
+    assert.deepEqual(await menuState(), { 복사: true, 붙여넣기: true, "모두 선택": true });
+    await shot("15-menu");
+    await inMenu("복사");
+    await until("메뉴로 복사", () => getClip().trim() === "붙여-51");
+
+    setClip("echo menu-$((60+1))\u001b[201~");
+    await menuAt(await rowOf("붙여-51"));
+    assert.equal((await menuState()).복사, false, "복사하면 선택이 풀린다");
+    await inMenu("붙여넣기");
+    await waitScreen("$ echo menu-$((60+1))[201~");
+    // 메뉴를 닫은 뒤에도 바로 입력할 수 있다.
+    assert.ok(await js("return document.activeElement.classList.contains('xterm-helper-textarea')"));
+    await ctrl("c");
+
+    // 어느 방법으로 붙여넣어도 여러 줄은 확인받는다.
+    setClip("touch ~/clip-1\ntouch ~/clip-2\n");
+    for (const paste of [() => ctrl("v"), async () => { await menuAt(await rowOf("붙여-51")); await inMenu("붙여넣기"); }]) {
+      await paste();
+      await waitText("dialog", "2줄을 붙여넣을까요");
+      await click("취소", "dialog");
+    }
+    await sleep(300);
+    assert.ok(!readdirSync(home).some((n) => n.startsWith("clip-")));
+    await keys("clear\n");
+  });
 
   await test("탐색 1: 복사·잘라내기·붙여넣기와 같은 이름 처리", async () => {
     asUser("mkdir -p ~/lab/dst/폴더 ~/lab/폴더/안 && cd ~/lab && echo a > a.txt && echo b > '비 고.txt' && echo in > 폴더/안/in.txt && echo keep > dst/폴더/keep && echo old > dst/a.txt && ln -s /etc/hostname link && chmod 750 a.txt");
