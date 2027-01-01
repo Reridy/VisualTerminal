@@ -211,6 +211,7 @@ export class FilePane {
   async go(path: string | null, record = true, step = 0) {
     if (!this.sessionId) return;
     const request = ++this.request;
+    const typed = this.pathInput.value;
     this.message.textContent = "불러오는 중입니다.";
     try {
       const listing = await api.listFiles(this.sessionId, path);
@@ -232,7 +233,8 @@ export class FilePane {
       if (request !== this.request) return;
       this.message.textContent = toAppError(e).message;
     }
-    this.pathInput.value = this.path;
+    // 읽는 사이에 사용자가 새 주소를 쓰고 있으면 건드리지 않는다.
+    if (this.pathInput.value === typed) this.pathInput.value = this.path;
   }
 
   private async search(query: string) {

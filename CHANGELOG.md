@@ -2,6 +2,10 @@
 
 앱의 업데이트 창에 그대로 표시된다. 버전 제목은 `src-tauri/tauri.conf.json`의 버전과 같아야 한다.
 
+## 0.11.2
+
+- 파일 화면이 폴더를 읽는 동안 주소 칸에 쓰던 글자가 지워지거나 섞이던 문제를 고쳤습니다
+
 ## 0.11.1
 
 - VisualTerminal이 꺼져 있는데도 설치 프로그램이 "Insufficient permissions to close VisualTerminal"이라며 멈추던 문제를 고쳤습니다. 백신 같은 다른 프로그램이 앱 파일을 잠깐 열고 있어도 설치됩니다

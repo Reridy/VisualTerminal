@@ -1,11 +1,12 @@
 // 실제로 빌드한 앱을 실제 sshd에 붙여 SPEC.md의 완료 기준을 확인한다.
 // Linux 전용이고 root 권한이 필요하다(시험용 사용자와 SSH 서버를 만든다).
 // 실행: npm run e2e:build && sudo -E xvfb-run -a npm run e2e
+// Windows의 앱은 WSL 안에서 이 시험을 돌려 확인한다. 실행 방법은 .github/workflows/build.yml에 있다.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
-  chmodSync, chownSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync,
+  chmodSync, chownSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync,
   symlinkSync, writeFileSync,
 } from "node:fs";
 import http from "node:http";
@@ -13,8 +14,8 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { connectAi } from "../mcp-client.mjs";
+import { openPc } from "./pc.mjs";
 
-const APP = resolve("src-tauri/target/debug/visual-terminal");
 const OUT = resolve("tests/e2e/out");
 const USER = "vt-e2e";
 const PASSWORD = "맞는-pw-1234";
@@ -28,11 +29,12 @@ const UPDATE_PORT = 22426; // build.mjs가 시험용 앱에 넣는 주소와 같
 const GITHUB_PORT = 22427; // build.mjs가 시험용 앱에 넣는 주소와 같아야 한다
 
 assert.equal(process.getuid(), 0, "root 권한으로 실행해야 합니다");
-assert.ok(existsSync(APP), "먼저 앱을 빌드하세요: npm run e2e:build");
 rmSync(OUT, { recursive: true, force: true });
 mkdirSync(OUT, { recursive: true });
 const tmp = mkdtempSync(join(tmpdir(), "vt-e2e-"));
 chmodSync(tmp, 0o755);
+const pc = openPc(tmp, DRIVER_PORT);
+assert.ok(existsSync(pc.app), "먼저 앱을 빌드하세요: npm run e2e:build");
 const run = (cmd, args, opts = {}) => execFileSync(cmd, args, { encoding: "utf8", ...opts });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -63,6 +65,13 @@ const userKeys = {
   rsa: keygen("rsa", "-t", "rsa", "-b", "2048", "-N", ""),
   locked: keygen("locked", "-t", "ed25519", "-N", PASSPHRASE),
 };
+// 앱이 읽을 수 있는 곳에 둔다.
+if (pc.files !== tmp) {
+  for (const [name, path] of Object.entries(userKeys)) {
+    for (const end of ["", ".pub"]) copyFileSync(path + end, join(pc.files, name + end));
+    userKeys[name] = join(pc.files, name);
+  }
+}
 
 let sshd;
 async function startSshd(hostKey) {
@@ -86,11 +95,11 @@ async function startSshd(hostKey) {
 
 // ---------- WebDriver ----------
 let driver, session;
-async function wd(method, path, body) {
-  const res = await fetch(`http://127.0.0.1:${DRIVER_PORT}${path}`, {
+async function wd(method, path, body, timeout = 20000) {
+  const res = await fetch(`http://${process.env.VT_E2E_DRIVER_HOST ?? "127.0.0.1"}:${DRIVER_PORT}${path}`, {
     method,
     body: body && JSON.stringify(body),
-    signal: AbortSignal.timeout(20000),
+    signal: AbortSignal.timeout(timeout),
   });
   const { value } = await res.json();
   if (value?.error) throw new Error(`${value.error}: ${value.message}`);
@@ -101,17 +110,17 @@ const js = (script, ...args) => s("POST", "/execute/sync", { script, args });
 const find = async (css) => Object.values(await s("POST", "/element", { using: "css selector", value: css }))[0];
 
 async function openApp() {
+  pc.start?.();
   const value = await wd("POST", "/session", {
-    capabilities: { alwaysMatch: { "webkitgtk:browserOptions": { binary: APP, args: [] } } },
-  });
+    capabilities: { alwaysMatch: pc.capabilities },
+  }, 120000); // 새 Windows에서는 WebView2가 처음 켜지는 데 오래 걸린다.
   session = value.sessionId;
   await until("앱 화면", () => js("return !!document.querySelector('#empty')?.textContent"));
 }
-/** 창이 닫힌 뒤에도 웹뷰 프로세스가 잠시 남아 데이터 폴더에 쓴다. 모두 끝날 때까지 기다린다. */
 async function closeApp() {
-  await s("DELETE", "");
-  await until("앱 종료", () => !run("ps", ["-eo", "stat=,comm="]).split("\n").some((line) =>
-    /^[^Z]\S*\s+(visual-terminal|WebKitNetwork|WebKitWeb(?!Driver))/.test(line)));
+  await s("DELETE", "").catch((e) => { if (!pc.windows) throw e; });
+  await pc.stop?.();
+  await until("앱 종료", () => !pc.running());
 }
 const shot = async (name) => writeFileSync(join(OUT, `${name}.png`), Buffer.from(await s("GET", "/screenshot"), "base64"));
 
@@ -124,7 +133,7 @@ async function pressElement(el) {
 async function click(label, scope = "body") {
   // 창이 겹쳐 있으면 맨 위의 창에서 찾는다.
   const el = await until(`'${label}' 버튼`, () =>
-    js("return [...document.querySelectorAll(arguments[0] + ' button')].reverse().find(b => (b.textContent === arguments[1] || b.ariaLabel === arguments[1]) && b.getClientRects().length) ?? null", scope, label));
+    js("return [...document.querySelectorAll(arguments[0] + ' button')].reverse().find(b => (b.textContent === arguments[1] || b.ariaLabel === arguments[1]) && b.getClientRects().length && !b.disabled) ?? null", scope, label));
   await pressElement(el);
 }
 async function type(css, value) {
@@ -162,7 +171,7 @@ async function addHost({ name, address = "127.0.0.1", port = SSH_PORT, key, stor
   await type("dialog [name=user]", USER);
   if (key) {
     await s("POST", `/element/${await find("dialog input[value=key]")}/click`, {});
-    await type("dialog [name=keyPath]", key);
+    await type("dialog [name=keyPath]", pc.path(key));
   }
   if (stored) {
     await s("POST", `/element/${await find("dialog input[value=stored]")}/click`, {});
@@ -203,13 +212,15 @@ async function clickRow(name, times = 1) {
   await s("POST", "/actions", { actions: [mouse] });
 }
 async function goTo(path) {
+  // 앞의 폴더를 다 읽으면 주소 칸이 바뀌므로 먼저 기다린다.
+  await until("앞 폴더 열림", () => js("return !document.querySelector(arguments[0] + ' > .status').textContent.includes('불러오는')", files));
   await type(`${files} [name=path]`, path);
   await s("POST", `/element/${await find(`${files} [name=path]`)}/value`, { text: "\uE007" });
   await until(`${path} 열림`, () => js("return document.querySelector(arguments[0] + ' [name=path]').value === arguments[1] && !document.querySelector(arguments[0] + ' > .status').textContent.includes('불러오는')", files, path));
 }
 /** 실제 끌어다 놓기 때 Tauri가 보내는 것과 같은 이벤트를 보낸다. */
 const drop = (paths) =>
-  js("window.__TAURI_INTERNALS__.invoke('plugin:event|emit', { event: 'tauri://drag-drop', payload: { paths: arguments[0], position: { x: 1, y: 1 } } })", paths);
+  js("window.__TAURI_INTERNALS__.invoke('plugin:event|emit', { event: 'tauri://drag-drop', payload: { paths: arguments[0], position: { x: 1, y: 1 } } })", paths.map(pc.path));
 const waitTransfer = async (part, timeout = 30000) => {
   await waitText(jobs, part, timeout);
   await click("지우기", jobs);
@@ -326,22 +337,8 @@ try {
   updates.listen(UPDATE_PORT, "127.0.0.1");
   github.listen(GITHUB_PORT, "127.0.0.1");
 
-  // 앱이 쓰는 '내 PC'의 홈과 다운로드 폴더
-  const pc = join(tmp, "pc");
-  const downloads = join(pc, "Downloads");
-  mkdirSync(join(pc, ".config"), { recursive: true });
-  mkdirSync(downloads);
-  writeFileSync(join(pc, ".config/user-dirs.dirs"), 'XDG_DOWNLOAD_DIR="$HOME/Downloads"\n');
-
-  // 'PC에 설치된 프로그램' 대신, 어떤 파일을 열었는지만 적는다.
-  const bin = join(tmp, "bin");
-  mkdirSync(bin);
-  writeFileSync(join(bin, "xdg-open"), `#!/bin/sh\necho "$1" >> ${tmp}/opened\n`, { mode: 0o755 });
-
-  driver = spawn("WebKitWebDriver", [`--port=${DRIVER_PORT}`], {
-    stdio: "ignore",
-    env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, HOME: pc, XDG_CONFIG_HOME: join(pc, ".config"), XDG_DATA_HOME: join(tmp, "data"), WEBKIT_DISABLE_COMPOSITING_MODE: "1", TAURI_AUTOMATION: "true", TAURI_WEBVIEW_AUTOMATION: "true" },
-  });
+  const { downloads } = pc;
+  driver = pc.startDriver();
   await until("WebDriver", () => wd("GET", "/status"));
   await openApp();
 
@@ -531,6 +528,10 @@ try {
     await s("POST", `/element/${await find(`${files} [name=showHidden]`)}/click`, {});
     await waitText(`${files} tbody`, ".bashrc");
     await shot("6-files");
+    // 폴더를 읽는 동안 주소를 쓰기 시작해도 쓰던 글자가 남는다.
+    await js("[...document.querySelectorAll(arguments[0] + ' .path button')].pop().click(); document.querySelector(arguments[0] + ' [name=path]').value = '/home/쓰는 중'", files);
+    await until("다시 읽음", () => js("return !document.querySelector(arguments[0] + ' > .status').textContent.includes('불러오는')", files));
+    assert.equal(await js("return document.querySelector(arguments[0] + ' [name=path]').value", files), "/home/쓰는 중");
     await clickRow("work-link", 2);
     await waitText(`${files} tbody`, "안쪽");
   });
@@ -564,14 +565,14 @@ try {
     assert.ok(existsSync(`${home}/work/안쪽/a.txt`), "링크 바깥 파일은 남아야 한다");
   });
 
-  const big = join(tmp, "큰 파일.bin");
+  const big = join(pc.files, "큰 파일.bin");
   await test("파일 2: 끌어다 놓아 폴더째 올리고, 받은 내용이 같다", async () => {
     writeFileSync(big, randomBytes(30 << 20));
-    const folder = join(tmp, "올릴 폴더");
+    const folder = join(pc.files, "올릴 폴더");
     mkdirSync(join(folder, "하위/빈 폴더"), { recursive: true });
     writeFileSync(join(folder, "하위/메모.txt"), "한글 메모");
     writeFileSync(join(folder, "empty"), "");
-    symlinkSync(folder, join(folder, "loop"));
+    pc.linkFolder(folder, join(folder, "loop"));
     const start = Date.now();
     await drop([big, folder]);
     await waitText("dialog .failures", "폴더 링크는 올리지 않습니다", 30000);
@@ -594,8 +595,8 @@ try {
 
   await test("파일 3: 덮어쓰기는 확인받고, 원래 권한과 링크를 지킨다", async () => {
     asUser("cd ~/work && echo old > secret.txt && chmod 600 secret.txt && ln -s secret.txt linked.txt");
-    const local = join(tmp, "secret.txt");
-    const linked = join(tmp, "linked.txt");
+    const local = join(pc.files, "secret.txt");
+    const linked = join(pc.files, "linked.txt");
     writeFileSync(local, "new");
     writeFileSync(linked, "via link");
     await drop([local]);
@@ -616,7 +617,7 @@ try {
   });
 
   await test("파일 2: 전송을 취소하면 원래 파일이 남고 찌꺼기가 없다", async () => {
-    const huge = join(tmp, "secret.txt");
+    const huge = join(pc.files, "secret.txt");
     run("truncate", ["-s", "3G", huge]);
     await drop([huge]);
     await click("덮어쓰기", "dialog");
@@ -644,7 +645,7 @@ try {
       await click("지우기", jobs);
       assert.deepEqual(readdirSync(small), []);
       await goTo("/etc");
-      await drop([join(tmp, "linked.txt")]);
+      await drop([join(pc.files, "linked.txt")]);
       await waitText("dialog", "관리자 권한으로 올릴까요");
       await click("취소", "dialog");
       await waitText("dialog .failures", "권한이 없습니다");
@@ -697,22 +698,19 @@ try {
   });
 
   await test("키: 클립보드에서 가져오면 클립보드가 비고, 디스크에 평문이 없다", async () => {
-    const copy = (value) => run("xclip", ["-selection", "clipboard"], { input: value, stdio: ["pipe", "ignore", "ignore"] });
     const pem = readFileSync(userKeys.rsa, "utf8");
     await click("SSH 키 관리");
     await click("클립보드에서 가져오기", "dialog");
     await type("dialog [name=keyName]", "옮긴 키");
-    copy(readFileSync(`${userKeys.rsa}.pub`, "utf8"));
+    pc.setClip(readFileSync(`${userKeys.rsa}.pub`, "utf8"));
     await click("가져오고 클립보드 비우기", "dialog");
     await waitText("dialog .error", "공개 키가 복사되어 있습니다");
-    copy(pem);
+    pc.setClip(pem);
     await click("가져오고 클립보드 비우기", "dialog");
     await waitText("dialog .keys", "옮긴 키");
-    let left = "";
-    try { left = run("timeout", ["2", "xclip", "-selection", "clipboard", "-o"], { stdio: ["ignore", "pipe", "ignore"] }); } catch {}
-    assert.equal(left.trim(), "");
+    assert.equal(pc.getClip().trim(), "");
     const secretLine = pem.split("\n")[5];
-    const stored = run("find", [join(tmp, "data"), "-type", "f"]).trim().split("\n");
+    const stored = run("find", [pc.data, "-type", "f"]).trim().split("\n");
     assert.ok(stored.some((f) => f.endsWith(".key")));
     for (const f of stored) {
       const bytes = readFileSync(f, "latin1");
@@ -739,7 +737,7 @@ try {
     const offer = (signature) => {
       release = {
         version: "9.9.9", notes: "시험용 변경 사항",
-        platforms: { "linux-x86_64": { url: `http://127.0.0.1:${UPDATE_PORT}/app`, signature } },
+        platforms: { [pc.target]: { url: `http://127.0.0.1:${UPDATE_PORT}/app`, signature } },
       };
     };
     const current = `v${JSON.parse(readFileSync("src-tauri/tauri.conf.json", "utf8")).version}`;
@@ -900,7 +898,7 @@ try {
   };
   /** 창의 닫기 단추를 눌렀을 때 Tauri가 보내는 것과 같은 이벤트 */
   const closeWindow = () => js("window.__TAURI_INTERNALS__.invoke('plugin:event|emit', { event: 'tauri://close-requested' })");
-  const openedFiles = () => (existsSync(`${tmp}/opened`) ? readFileSync(`${tmp}/opened`, "utf8").trim().split("\n") : []);
+  const { openedFiles } = pc;
 
   // ---------- 조각 5 ----------
   const lab = `${home}/lab`;
@@ -939,10 +937,7 @@ try {
   }
 
   await test("터미널: Ctrl+C·Ctrl+V와 오른쪽 클릭 메뉴로 복사하고 붙여넣는다", async () => {
-    const setClip = (value) => run("xclip", ["-selection", "clipboard"], { input: value, stdio: ["pipe", "ignore", "ignore"] });
-    const getClip = () => {
-      try { return run("timeout", ["2", "xclip", "-selection", "clipboard", "-o"], { stdio: ["ignore", "pipe", "ignore"] }); } catch { return ""; }
-    };
+    const { setClip, getClip } = pc;
     const rowOf = (part) => js("return [...document.querySelectorAll('.panel:not([hidden]) .xterm-rows > div')].findLast(r => r.textContent.replaceAll('\u00a0', ' ').includes(arguments[0]))", part);
     /** 마우스로 그 줄을 끝까지 끌어서 고른다. */
     const selectRow = async (part) => {
@@ -1008,6 +1003,106 @@ try {
     assert.ok(!readdirSync(home).some((n) => n.startsWith("clip-")));
     await keys("clear\n");
   });
+
+  if (pc.windows) {
+    /** 화면 요소의 가운데. 앱 창 안의 좌표다. */
+    const middle = (el) => js("const r = arguments[0].getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2].map(v => Math.round(v * devicePixelRatio)).join(' ')", el);
+    const lastRow = (part) => until(`'${part}' 줄`, () => js("return [...document.querySelectorAll('.panel:not([hidden]) .xterm-rows > div')].findLast(r => r.textContent.replaceAll('\u00a0', ' ').includes(arguments[0])) ?? null", part));
+    const menuItem = (label) => until(`메뉴의 '${label}'`, () => js("return [...document.querySelectorAll('.menu button')].find(b => b.querySelector('span').textContent === arguments[0]) ?? null", label));
+
+    await test("Windows 입력: 실제 키보드와 마우스로 터미널에서 복사하고 붙여넣는다", async () => {
+      await browse(home);
+      pc.input("place 760 40 1100 720");
+      await ctrl("c");
+      await keys("clear; echo real-$((40+2))\n");
+      await waitScreen("real-42");
+      const box = await js("const r = arguments[0].getBoundingClientRect(); return [r.x + 1, r.y + r.height / 2, r.right - 20].map(v => Math.round(v * devicePixelRatio))", await lastRow("real-42"));
+      pc.setClip("앞의 내용");
+      pc.input(`app; move ${box[0]} ${box[1]}; down; move ${box[2]} ${box[1]}; up; keys ctrl+c`);
+      await until("Ctrl+C로 복사", () => pc.getClip().trim() === "real-42");
+
+      pc.setClip("echo 진짜-$((50+1))");
+      pc.input("keys ctrl+v");
+      await waitScreen("$ echo 진짜-$((50+1))");
+      pc.input("keys enter");
+      await waitScreen("진짜-51");
+      assert.equal((await screen()).split("$((50+1))").length, 2, "한 번만 붙여넣어야 한다");
+
+      const row = await js("const r = arguments[0].getBoundingClientRect(); return [r.x + 1, r.y + r.height / 2, r.right - 20].map(v => Math.round(v * devicePixelRatio))", await lastRow("진짜-51"));
+      pc.input(`app; move ${row[0]} ${row[1]}; down; move ${row[2]} ${row[1]}; up; move ${row[0] + 20} ${row[1]}; rightclick`);
+      const copy = await middle(await menuItem("복사"));
+      await shot("17-real-menu");
+      pc.input(`app; move ${copy}; click`);
+      await until("메뉴로 복사", () => pc.getClip().trim() === "진짜-51");
+      pc.setClip("echo menu-$((60+1))");
+      pc.input(`app; move ${row[0] + 20} ${row[1]}; rightclick`);
+      const paste = await middle(await menuItem("붙여넣기"));
+      pc.input(`app; move ${paste}; click`);
+      await waitScreen("$ echo menu-$((60+1))");
+      pc.input("keys enter");
+      await waitScreen("menu-61");
+
+      await keys("sleep 300\n");
+      await until("sleep 실행", () => run("pgrep", ["-u", USER, "-x", "sleep"]).trim());
+      pc.input("keys ctrl+c");
+      await until("sleep 중단", () => { try { run("pgrep", ["-u", USER, "-x", "sleep"]); return false; } catch { return true; } });
+    });
+
+    await test("Windows 입력: 탐색기에서 파일과 폴더를 끌어다 놓아 올린다", async () => {
+      const from = join(pc.files, "끌기");
+      mkdirSync(join(from, "폴더/안"), { recursive: true });
+      writeFileSync(join(from, "한글 이름.txt"), "끌어서 올림");
+      writeFileSync(join(from, "폴더/안/속.txt"), "속");
+      asUser("rm -rf ~/dropped && mkdir ~/dropped");
+      await browse(`${home}/dropped`);
+      pc.input("place 760 40 1100 720");
+      const to = await middle(await js("return document.querySelector(arguments[0])", list));
+      for (const [name, made] of [["한글 이름.txt", "한글 이름.txt"], ["폴더", "폴더/안/속.txt"]]) {
+        const [x, y] = pc.explore(from, name);
+        pc.input(`screen; move ${x} ${y}; down; move ${x + 15} ${y + 5}; app; move ${to}; wait 500; move ${to}; up`);
+        await until(`${name} 올라감`, () => existsSync(`${home}/dropped/${made}`), 15000);
+        await clearJobs();
+        pc.closeExplorer(); // 다음에 여는 창이 앱을 가리지 않게 한다.
+      }
+      assert.equal(readFileSync(`${home}/dropped/한글 이름.txt`, "utf8"), "끌어서 올림");
+      await shot("17-real-drop");
+      await goTo(home);
+    });
+
+    await test("Windows 입력: 한글 입력기로 조합한 글자가 빠지거나 두 번 들어가지 않는다", async () => {
+      asUser("rm -rf ~/ime && mkdir ~/ime");
+      await browse(`${home}/ime`);
+      pc.input("place 760 40 1100 720");
+      await ctrl("c");
+      await keys("clear; echo ");
+      const terminal = await middle(await js("return document.querySelector('.panel:not([hidden]) .xterm-screen')"));
+      // 마지막 글자 '요'는 조합이 끝나지 않은 채로 Enter를 누른다.
+      pc.input(`app; move ${terminal}; click; keys hangul d k s s u d g k t p d y; wait 300`);
+      await shot("17-real-ime");
+      pc.input("keys enter");
+      await waitScreen("안녕하세요");
+      await keys("echo end-$((1+1))\n");
+      await waitScreen("end-2");
+      const lines = (await screen()).replaceAll("\u00a0", " ").split("\n").map((line) => line.trim());
+      assert.ok(lines.includes("안녕하세요"), lines.join("\n"));
+
+      // 창의 입력 칸에서도 조합 중에 Enter를 누른다.
+      await click("새 폴더", files);
+      await until("이름 칸", () => js("return document.activeElement?.matches('dialog input')"));
+      pc.input("keys g k s r m f enter");
+      await until("한글 폴더", () => readdirSync(`${home}/ime`).includes("한글")).catch(async (e) => {
+        // 조합을 끝내는 Enter와 확인 Enter가 나뉘는 것은 정상이다.
+        if (!(await js("return !!document.querySelector('dialog')"))) throw e;
+        assert.equal(await js("return document.querySelector('dialog input').value"), "한글");
+        pc.input("keys enter");
+        await until("한글 폴더", () => readdirSync(`${home}/ime`).includes("한글"));
+      });
+      assert.deepEqual(readdirSync(`${home}/ime`), ["한글"]);
+      pc.input("keys hangul");
+      await waitDialogGone();
+      await goTo(home);
+    });
+  }
 
   await test("탐색 1: 복사·잘라내기·붙여넣기와 같은 이름 처리", async () => {
     asUser("mkdir -p ~/lab/dst/폴더 ~/lab/폴더/안 && cd ~/lab && echo a > a.txt && echo b > '비 고.txt' && echo in > 폴더/안/in.txt && echo keep > dst/폴더/keep && echo old > dst/a.txt && ln -s /etc/hostname link && chmod 750 a.txt");
@@ -1726,7 +1821,7 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
 
   await test("관리자 1·3·4: 폴더째 올리고, 덮어쓸 때 백업하고 주인과 권한을 지킨다", async () => {
     await browse(etc);
-    const folder = join(tmp, "admin-up");
+    const folder = join(pc.files, "admin-up");
     mkdirSync(join(folder, "안/빈"), { recursive: true });
     const blob = randomBytes(3 << 20);
     writeFileSync(join(folder, "안/blob"), blob, { mode: 0o755 });
@@ -1752,8 +1847,8 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
 
     writeFileSync(`${etc}/app.conf`, "old", { mode: 0o640 });
     chownSync(`${etc}/app.conf`, 0, uid);
-    writeFileSync(join(tmp, "app.conf"), "새 내용");
-    await drop([join(tmp, "app.conf")]);
+    writeFileSync(join(pc.files, "app.conf"), "새 내용");
+    await drop([join(pc.files, "app.conf")]);
     await click("덮어쓰기", "dialog");
     await waitText("dialog", "/var/backups/visualterminal에 백업");
     await shot("16-overwrite");
@@ -1770,7 +1865,7 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
     const www = Number(run("id", ["-u", "www-data"]));
     mkdirSync(site, { recursive: true });
     chownSync(site, www, www);
-    const huge = join(tmp, "huge.bin");
+    const huge = join(pc.files, "huge.bin");
     run("truncate", ["-s", "3G", huge]);
     const start = async (dir, replacing) => {
       await browse(dir);
@@ -1813,12 +1908,12 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
     const www = Number(run("id", ["-u", "www-data"]));
     mkdirSync(`${site}/rooted`, { recursive: true });
     chownSync(site, www, www);
-    writeFileSync(join(tmp, "page.html"), "<p>");
-    writeFileSync(join(tmp, "fstab"), "broken");
+    writeFileSync(join(pc.files, "page.html"), "<p>");
+    writeFileSync(join(pc.files, "fstab"), "broken");
     const fstab = readFileSync("/etc/fstab", "utf8");
     const send = async (dir, name, replacing) => {
       await browse(dir);
-      await drop([join(tmp, name)]);
+      await drop([join(pc.files, name)]);
       if (replacing) await click("덮어쓰기", "dialog");
       await waitText("dialog", "관리자 권한으로 올릴까요");
       if (await js("return !!document.querySelector('dialog [name=sudo]')")) await type("dialog [name=sudo]", PASSWORD);
@@ -1843,9 +1938,9 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
     writeFileSync(mine, "old", { mode: 0o640 });
     chownSync(mine, uid, uid);
     const inode = statSync(mine).ino;
-    writeFileSync(join(tmp, "mine.txt"), "new content");
+    writeFileSync(join(pc.files, "mine.txt"), "new content");
     await browse(etc);
-    await drop([join(tmp, "mine.txt")]);
+    await drop([join(pc.files, "mine.txt")]);
     await click("덮어쓰기", "dialog");
     await until("바뀜", () => readFileSync(mine, "utf8") === "new content");
     await until("임시 파일 정리", () => !readdirSync(home).some((n) => n.startsWith(".vt-")));
@@ -2176,13 +2271,14 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
     await js("[...document.querySelectorAll(arguments[0] + ' .views button')][arguments[1]].click()", apps, ["installed", "updates", "find"].indexOf(view));
   };
   const pickApp = async (name) => {
-    const el = await until(`'${name}' 앱`, () => js("return document.querySelector(arguments[0] + ` tr[data-name='${arguments[1]}'] button`)", apps, name), 30000);
-    await js("arguments[0].scrollIntoView({ block: 'center' }); arguments[0].click()", el);
+    // 찾은 뒤 누르기 전에 목록이 새로 그려질 수 있어 한 번에 한다.
+    await until(`'${name}' 앱`, () => js("const b = document.querySelector(arguments[0] + ` tr[data-name='${arguments[1]}'] button`); b?.scrollIntoView({ block: 'center' }); b?.click(); return !!b", apps, name), 30000);
   };
   const findApp = async (query) => {
     await openApps("find");
     await type(`${apps} input[type=search]`, query);
     await click("찾기", apps);
+    await until("찾기 끝남", async () => !(await text(apps)).includes("찾는 중입니다"), 30000);
   };
   /** 처음 한 번만 비밀번호를 묻는다. */
   const agree = async (label) => {
@@ -2422,7 +2518,7 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
   const aiAsk = "dialog.ai-ask";
   const ais = [];
   const newAi = async (options) => {
-    const ai = await connectAi(resolve("src-tauri/target/debug/vt-mcp"), { env: { ...process.env, XDG_DATA_HOME: join(tmp, "data") }, ...options });
+    const ai = await connectAi(pc.bridge, { env: pc.bridgeEnv, ...options });
     ais.push(ai);
     return ai;
   };
@@ -2439,7 +2535,7 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
   const closeAi = () => click("닫기", aiSettings);
   const toggleBox = (selector) => js("document.querySelector(arguments[0]).click()", selector);
   const chooseCommands = (value) => js("const s = document.querySelector(arguments[0] + ' [name=commands]'); s.value = arguments[1]; s.dispatchEvent(new Event('change'))", aiSettings, value);
-  const lastLog = () => JSON.parse(readFileSync(join(tmp, "data/io.github.reridy.visualterminal/ai-log.json"), "utf8")).at(-1);
+  const lastLog = () => JSON.parse(readFileSync(join(pc.data, "ai-log.json"), "utf8")).at(-1);
   let ai;
   const S = { server: "편집 서버" };
 
@@ -2628,8 +2724,8 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
     await chooseCommands("trust");
     await click("확인하지 않기", "dialog");
     const command = (text) => ai.call("run_command", { ...S, command: text, reason: "" });
-    await until("저장", async () => JSON.parse(readFileSync(join(tmp, "data/io.github.reridy.visualterminal/ai.json"), "utf8")).hosts
-      && readFileSync(join(tmp, "data/io.github.reridy.visualterminal/ai.json"), "utf8").includes('"trust"'));
+    await until("저장", async () => JSON.parse(readFileSync(join(pc.data, "ai.json"), "utf8")).hosts
+      && readFileSync(join(pc.data, "ai.json"), "utf8").includes('"trust"'));
     await closeAi();
     assert.match((await command("echo 바로")).text, /바로/);
     assert.equal(lastLog().result, "성공 (앱에서 확인하지 않음)");
@@ -2715,7 +2811,7 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
   // ---------- 다른 PC와 맞추기 ----------
   // 앱의 데이터 폴더를 바꿔 끼워 PC 두 대를 흉내 낸다. 비밀번호 저장소(커널 키링)는 두 PC가 함께 쓰게 되므로,
   // 처음 한 번은 로그아웃해서 새 PC처럼 만들고 그 뒤로는 로그인된 채로 오간다.
-  const data = join(tmp, "data");
+  const { data } = pc;
   const SYNC_PASS = "충분히 긴 동기화 암호";
   let pc_ = null;
   async function usePc(name) {
@@ -2725,7 +2821,7 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
     pc_ = name;
     await openApp();
   }
-  const local = (file) => JSON.parse(readFileSync(join(data, "io.github.reridy.visualterminal", file), "utf8"));
+  const local = (file) => JSON.parse(readFileSync(join(data, file), "utf8"));
   const names = () => js("return [...document.querySelectorAll('#hosts strong')].map(e => e.textContent).sort().join()");
   const waitNames = (list, timeout) => until(`서버 목록 ${list}`, async () => (await names()) === list, timeout).catch(async (e) => {
     throw new Error(`${e.message}\n지금: ${await names()} / ${await text("#sync")}`);
@@ -2748,8 +2844,10 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
     await click("GitHub로 로그인", "#sync");
     await waitText("dialog .login-code", "ABCD-1234");
     await click("GitHub 페이지 열기", "dialog");
-    await until("브라우저", () => readFileSync(join(tmp, "opened"), "utf8").includes(`http://127.0.0.1:${GITHUB_PORT}/login/device`));
-    assert.ok(!readFileSync(join(tmp, "opened"), "utf8").includes("evil"), "GitHub가 준 주소를 열면 안 된다");
+    if (pc.openedUrls) {
+      await until("브라우저", () => pc.openedUrls().includes(`http://127.0.0.1:${GITHUB_PORT}/login/device`));
+      assert.ok(!pc.openedUrls().join().includes("evil"), "GitHub가 준 주소를 열면 안 된다");
+    } else await until("브라우저", () => hub.log.some((line) => line.startsWith("GET /login/device ")), 60000);
   }
   await test("동기화 1·3: 코드로 로그인하고, 암호를 정해 암호화한 목록만 올린다", async () => {
     if (existsSync(data)) { await closeApp(); renameSync(data, `${data}-before`); await openApp(); }
@@ -2795,7 +2893,7 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
       assert.ok(!raw.includes(secret) && !hub.log.join().includes(secret), `${secret}이 보인다`);
     }
     assert.ok(!hub.log.join().includes(Buffer.from("nas.example.test").toString("base64").slice(0, 16)));
-    const state = readFileSync(join(data, "io.github.reridy.visualterminal/sync.json"), "utf8");
+    const state = readFileSync(join(data, "sync.json"), "utf8");
     assert.ok(!/access-|refresh-/.test(state) && !state.includes(SYNC_PASS), "토큰과 암호는 파일에 없어야 한다");
   });
 
@@ -2810,7 +2908,7 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
     await click("로그아웃", "dialog");
     await waitText("#sync", "GitHub로 로그인");
     assert.equal(await names(), "가-서버,나-서버");
-    assert.ok(!existsSync(join(data, "io.github.reridy.visualterminal/sync.json")));
+    assert.ok(!existsSync(join(data, "sync.json")));
     await closeApp();
     await openApp();
     await waitText("#sync", "GitHub로 로그인");
@@ -2839,7 +2937,7 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
     await hostButton("나-서버", "접속");
     await waitText("dialog", "서버 수정");
     await type("dialog [name=address]", "127.0.0.1");
-    await type("dialog [name=keyPath]", userKeys.plain);
+    await type("dialog [name=keyPath]", pc.path(userKeys.plain));
     await pushed(() => click("저장", "dialog"));
     assert.ok(!(await text("#hosts")).includes("골라 주세요"));
   });
@@ -2860,7 +2958,7 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
     await usePc("a");
     await synced();
     assert.equal(Object.values(local("favorites.json")).flat().join(), home);
-    assert.ok(!existsSync(join(data, "io.github.reridy.visualterminal/known_hosts.json")), "저절로 믿으면 안 된다");
+    assert.ok(!existsSync(join(data, "known_hosts.json")), "저절로 믿으면 안 된다");
     await hostButton("나-서버", "접속");
     await waitText("dialog", "다른 PC에서 확인한 지문과 같습니다");
     await shot("14-same-fingerprint");
@@ -3011,6 +3109,7 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
   await closeApp().catch(() => {});
   driver?.kill();
   sshd?.kill("SIGKILL");
+  try { pc.close(); } catch {}
   fake.close();
   web.close();
   github.closeAllConnections();
