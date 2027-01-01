@@ -2,6 +2,10 @@
 
 앱의 업데이트 창에 그대로 표시된다. 버전 제목은 `src-tauri/tauri.conf.json`의 버전과 같아야 한다.
 
+## 0.11.1
+
+- VisualTerminal이 꺼져 있는데도 설치 프로그램이 "Insufficient permissions to close VisualTerminal"이라며 멈추던 문제를 고쳤습니다. 백신 같은 다른 프로그램이 앱 파일을 잠깐 열고 있어도 설치됩니다
+
 ## 0.11.0
 
 - 왼쪽 아래 **AI 연결**: Claude Desktop이나 Claude Code가 접속해 둔 서버의 상태, 서비스 로그, 설치된 앱을 볼 수 있습니다. 기본은 꺼져 있고, 켠 뒤에도 허용한 서버만 보입니다
