@@ -116,11 +116,16 @@ async function closeApp() {
 const shot = async (name) => writeFileSync(join(OUT, `${name}.png`), Buffer.from(await s("GET", "/screenshot"), "base64"));
 
 const text = (css) => js("return [...document.querySelectorAll(arguments[0])].filter(e => e.offsetParent || e.closest('dialog')).map(e => e.textContent).join('\\n')", css);
+/** 목록 끝에 조금만 보이는 단추는 WebDriver가 누르지 못하므로 먼저 보이게 한다. */
+async function pressElement(el) {
+  await js("arguments[0].scrollIntoView({ block: 'nearest' })", el);
+  await s("POST", `/element/${Object.values(el)[0]}/click`, {});
+}
 async function click(label, scope = "body") {
   // 창이 겹쳐 있으면 맨 위의 창에서 찾는다.
   const el = await until(`'${label}' 버튼`, () =>
     js("return [...document.querySelectorAll(arguments[0] + ' button')].reverse().find(b => (b.textContent === arguments[1] || b.ariaLabel === arguments[1]) && b.getClientRects().length) ?? null", scope, label));
-  await s("POST", `/element/${Object.values(el)[0]}/click`, {});
+  await pressElement(el);
 }
 async function type(css, value) {
   const id = await until(css, () => find(css));
@@ -167,7 +172,7 @@ async function addHost({ name, address = "127.0.0.1", port = SSH_PORT, key, stor
 }
 async function hostButton(name, label) {
   const el = await js("return [...document.querySelectorAll('#hosts li')].find(l => l.querySelector('strong').textContent === arguments[0]).querySelectorAll('.host-actions button')[arguments[1]]", name, ["접속", "수정", "삭제"].indexOf(label));
-  await s("POST", `/element/${Object.values(el)[0]}/click`, {});
+  await pressElement(el);
 }
 async function closeTab(connected) {
   await click(await js("return document.querySelector('.tab.active .icon').ariaLabel"));
