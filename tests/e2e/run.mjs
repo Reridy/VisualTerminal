@@ -914,13 +914,17 @@ try {
   const selectedNames = () => js("return [...document.querySelectorAll(arguments[0] + ' tbody tr.selected')].map(r => r.dataset.name)", files);
   const press = async (...held) => { await js("document.querySelector(arguments[0]).focus()", list); await key(...held); };
   // WebKitWebDriver는 오른쪽 단추를 뗄 때 왼쪽 단추를 뗀 것으로 보내 클릭이 더 생긴다. 그래서 이벤트를 직접 보낸다.
-  const rightClick = (name) => js(`
+  const rightClick = async (name) => {
+    // 새로 고친 목록에 아직 나타나지 않은 파일이면 빈 곳의 메뉴가 열리므로 기다린다.
+    if (name) await until(`'${name}' 파일`, async () => (await rowNames()).includes(name));
+    await js(`
     const list = document.querySelector(arguments[0]);
     const row = [...list.querySelectorAll("tbody tr")].find(r => r.dataset.name === arguments[1]);
     const target = row?.querySelector("button") ?? list;
     const box = target.getBoundingClientRect();
     target.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, clientX: box.x + 40, clientY: box.y + 10 }));
   `, list, name ?? null);
+  };
   async function dragTo(name, target, held) {
     const row = (n) => js("return [...document.querySelectorAll(arguments[0] + ' tbody tr')].find(r => r.dataset.name === arguments[1]).querySelector('button')", files, n);
     const [from, to] = [await row(name), await row(target)];
