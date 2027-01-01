@@ -23,6 +23,7 @@ use zeroize::Zeroizing;
 use crate::{
     error::{AppError, Result},
     ssh::Handle,
+    store::Host,
 };
 
 /// 화면이 아직 그리지 못한 출력이 이만큼 쌓이면 서버에서 읽기를 멈춘다.
@@ -51,6 +52,8 @@ enum Control {
 /// SSH 연결 하나. 터미널 탭과 screen 탭이 함께 쓴다.
 struct Connection {
     handle: Handle,
+    /// 접속할 때의 서버 정보. 그 뒤에 고친 내용은 들어 있지 않다.
+    host: Host,
     leases: AtomicUsize,
     /// 파일 화면을 처음 열 때 만들고 연결이 끝날 때까지 함께 쓴다.
     sftp: OnceCell<Arc<SftpSession>>,
@@ -272,6 +275,18 @@ impl Sessions {
         Ok(sftp.clone())
     }
 
+    /// 지금 접속해 있는 서버들. 한 서버에 여러 번 접속했으면 하나만 돌려준다.
+    pub fn hosts(&self) -> Vec<(String, Host)> {
+        let mut found: Vec<(String, Host)> = vec![];
+        for (id, session) in self.0.lock().unwrap().iter() {
+            let connection = &session.connection;
+            if !connection.handle.is_closed() && found.iter().all(|(_, h)| *h != connection.host) {
+                found.push((id.clone(), connection.host.clone()));
+            }
+        }
+        found
+    }
+
     /// 명령을 실행하는 동안 탭이 닫혀도 끝까지 마칠 수 있게 연결을 붙잡아 둔다.
     pub fn lease(&self, id: &str) -> Result<Lease> {
         self.connection(id).map(Lease::new)
@@ -281,12 +296,13 @@ impl Sessions {
     pub async fn open(
         &self,
         handle: Handle,
+        host: Host,
         command: Option<String>,
         size: (u32, u32),
         on_data: Channel<InvokeResponseBody>,
         on_closed: Channel<Closed>,
     ) -> Result<String> {
-        let connection = Arc::new(Connection { handle, leases: AtomicUsize::new(0), sftp: OnceCell::new(), admin: Arc::default() });
+        let connection = Arc::new(Connection { handle, host, leases: AtomicUsize::new(0), sftp: OnceCell::new(), admin: Arc::default() });
         self.open_on(connection, command, size, on_data, on_closed).await
     }
 

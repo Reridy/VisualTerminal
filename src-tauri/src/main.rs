@@ -3,12 +3,16 @@
 
 mod admin;
 mod admin_files;
+mod ai;
+mod ai_tools;
 mod archive;
 mod document;
 mod error;
 mod external;
 mod files;
 mod github;
+#[allow(dead_code, unused_imports)] // 연결 프로그램만 쓰는 함수가 있다.
+mod ipc;
 mod keys;
 mod monitor;
 mod ops;
@@ -136,7 +140,7 @@ async fn connect(
     let secret = secret.map(Zeroizing::new).or_else(|| secrets::get(&id).ok().flatten());
     let credential = ssh::Credential::prepare(&host, secret.as_ref().map(|s| s.as_str()), &keys)?;
     let handle = ssh::connect(&host, known.as_deref(), peer.as_deref(), credential).await?;
-    let session_id = sessions.open(handle, command, size, on_data, on_closed).await?;
+    let session_id = sessions.open(handle, host, command, size, on_data, on_closed).await?;
     let warning = match secret {
         Some(secret) if remember => secrets::set(&id, &secret).err().map(|e| e.message),
         _ => None,
@@ -510,7 +514,7 @@ impl Transfers {
     }
 }
 
-fn download_dir(app: &AppHandle) -> Result<PathBuf> {
+pub(crate) fn download_dir(app: &AppHandle) -> Result<PathBuf> {
     let dir = app
         .path()
         .download_dir()
@@ -765,6 +769,7 @@ fn main() {
             app.manage(update::Pending::default());
             app.manage(Sessions::default());
             app.manage(Externals::default());
+            app.manage(ai::Ai::new(app.handle().clone()));
             external::purge(&external_dir(app.handle()).map_err(|e| e.message)?);
             Ok(())
         })
@@ -841,6 +846,16 @@ fn main() {
             sync_unlock,
             sync_run,
             sync_logout,
+            ai::ai_state,
+            ai::ai_log,
+            ai::ai_clear_log,
+            ai::ai_enable,
+            ai::ai_set_grant,
+            ai::ai_answer,
+            ai::ai_connection,
+            ai::ai_stop,
+            ai::ai_setup,
+            ai::ai_make_extension,
             update::check_update,
             update::install_update,
         ])
