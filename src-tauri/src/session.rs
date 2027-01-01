@@ -13,10 +13,10 @@ use russh::{ChannelMsg, Disconnect, Sig};
 use russh_sftp::client::SftpSession;
 use serde::Serialize;
 use tauri::ipc::{Channel, InvokeResponseBody};
-use tokio::sync::{
+use tokio::{io::AsyncRead, sync::{
     mpsc::{unbounded_channel, UnboundedSender},
     OnceCell,
-};
+}};
 
 use zeroize::Zeroizing;
 
@@ -120,7 +120,7 @@ impl Lease {
     pub async fn run_with(
         &self,
         command: &str,
-        stdin: &[u8],
+        stdin: impl AsyncRead + Unpin,
         max: usize,
         timeout: Option<Duration>,
         cancel: Option<&AtomicBool>,
@@ -131,9 +131,7 @@ impl Lease {
             channel.exec(true, command).await.map_err(lost)?;
             let (mut reader, writer) = channel.split();
             let feed = async {
-                if !stdin.is_empty() {
-                    let _ = writer.data(stdin).await;
-                }
+                let _ = writer.data(stdin).await;
                 let _ = writer.eof().await;
                 std::future::pending::<()>().await
             };

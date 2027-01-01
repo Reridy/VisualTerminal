@@ -1,5 +1,6 @@
 import { open } from "@tauri-apps/plugin-dialog";
 import { api, toAppError, type Direction, type FileEntry, type Outcome, type Policy, type Progress } from "./api";
+import { runAsAdmin } from "./admin";
 import { setFavorite } from "./folder-tree";
 import type { Target } from "./preview-pane";
 import { button, el, notify, showDialog, showMenu, type MenuItem } from "./dom";
@@ -27,6 +28,8 @@ const ARCHIVE = /\.(zip|tar|tgz|tar\.(gz|xz|bz2))$/i;
 
 interface Surroundings {
   hostId: string;
+  /** 접속한 계정. sudo 비밀번호를 물을 때 보여준다. */
+  user: () => string;
   /** 진행 중인 작업을 보여줄 곳 */
   transfers: HTMLElement;
   openFile: (path: string) => void;
@@ -744,27 +747,55 @@ export class FilePane {
   }
 
   private async makeFile() {
-    const { sessionId, path } = this;
-    if (!sessionId) return;
-    let created = "";
-    const done = await this.askName("새 파일", "만들고 열기", "", async (name) => {
-      await api.createFile(sessionId, path, name);
-      created = name.trim();
-    });
-    if (!done) return;
-    await this.afterChange(path, `touch ${paths(path, [created])}`);
-    this.around.openFile(join(path, created));
+    const { path } = this;
+    const made = await this.make("새 파일", "만들고 열기", "touch", api.createFile);
+    if (made) this.around.openFile(join(path, made));
   }
 
   private async makeDir() {
+    await this.make("새 폴더", "만들기", "mkdir", api.makeDir);
+  }
+
+  /** 이름을 물어 만든다. 권한이 없으면 관리자 권한으로 만들지 묻는다. 만든 이름을 돌려준다. */
+  private async make(title: string, confirm: string, command: string, run: typeof api.makeDir) {
     const { sessionId, path } = this;
-    if (!sessionId) return;
-    let command = "";
-    const done = await this.askName("새 폴더", "만들기", "", async (name) => {
-      await api.makeDir(sessionId, path, name);
-      command = `mkdir ${paths(path, [name.trim()])}`;
+    if (!sessionId) return null;
+    let name = "";
+    let denied = false;
+    const done = await this.askName(title, confirm, "", async (typed) => {
+      name = typed.trim();
+      try {
+        await run(sessionId, path, name, false);
+      } catch (e) {
+        if (toAppError(e).code !== "denied") throw e;
+        denied = true;
+      }
     });
-    if (done) await this.afterChange(path, command);
+    if (!done) return null;
+    if (denied) {
+      const ask = `${title}${title === "새 파일" ? "을" : "를"} 관리자 권한으로 만들까요?`;
+      try {
+        const made = await runAsAdmin(sessionId, this.around.user(), ask, "관리자 권한으로 만들기",
+          () => this.adminNotes(path, [name]), () => run(sessionId, path, name, true).then(() => true));
+        if (!made) return null;
+      } catch (e) {
+        await notify("만들지 못했습니다", toAppError(e).message);
+        return null;
+      }
+    }
+    await this.afterChange(path, `${denied ? "sudo " : ""}${command} ${paths(path, [name])}`);
+    return name;
+  }
+
+  private adminNotes(path: string, items: string[], replacing = false) {
+    return [
+      el("p", {}, `${this.around.user()} 계정은 이 폴더에 쓸 권한이 없습니다. 관리자 권한(sudo)으로 하면 새로 만든 것의 주인은 폴더의 주인과 같게 됩니다.`),
+      el("code", { className: "command" }, path),
+      el("ul", { className: "failures" }, ...items.slice(0, 100).map((name) => el("li", {}, name))),
+      ...(items.length > 100 ? [el("p", {}, `그 밖에 ${items.length - 100}개`)] : []),
+      ...(replacing ? [el("p", {}, "같은 이름의 파일은 새 내용으로 바뀝니다. 원본은 /var/backups/visualterminal에 백업합니다.")] : []),
+      el("small", {}, "앱에서는 관리자 권한으로 지우거나 옮길 수 없습니다. 잘못 만들면 터미널에서 sudo로 지워야 합니다."),
+    ];
   }
 
   private async rename() {
@@ -831,6 +862,7 @@ export class FilePane {
     const { sessionId, path } = this;
     if (!sessionId || !path) return;
     const up = direction === "upload";
+    let asAdmin = false;
     try {
       const conflicts = await api.transferConflicts(sessionId, direction, path, names);
       if (conflicts.length) {
@@ -845,7 +877,22 @@ export class FilePane {
         });
         if (!ok) return;
       }
-      await this.runTransfer({ sessionId, direction, dir: path, items, overwrite: conflicts.length > 0 }, names);
+      const args = { sessionId, direction, dir: path, items, overwrite: conflicts.length > 0 };
+      const outcome = await this.runTransfer(args, names);
+      // 폴더를 만들지 못하면 그 안의 것은 '없음'으로 실패한다.
+      const denied = outcome.failed.some((f) => f.code === "denied");
+      const retry = up && denied ? outcome.failed.filter((f) => ["denied", "missing"].includes(f.code)) : [];
+      let failed = outcome.failed;
+      if (retry.length && !outcome.cancelled) {
+        const admin = retry.map((f) => f.name);
+        const again = await runAsAdmin(sessionId, this.around.user(), "관리자 권한으로 올릴까요?", "관리자 권한으로 올리기",
+          () => this.adminNotes(path, admin, args.overwrite), () => this.runTransfer({ ...args, admin }, names));
+        if (again) {
+          asAdmin = true;
+          failed = [...failed.filter((f) => !retry.includes(f)), ...again.failed];
+        }
+      }
+      reportFailures(`${up ? "올리기" : "내려받기"}에 실패한 항목이 있습니다`, { ...outcome, failed });
     } catch (e) {
       await notify(up ? "올리지 못했습니다" : "내려받지 못했습니다", toAppError(e).message);
     }
@@ -854,7 +901,9 @@ export class FilePane {
       this.around.changed([path]);
     }
     const remote = names.map((n) => `서버:${quote(join(path, n))}`).join(" ");
-    this.showCommand(up ? `scp -r ${names.map(quote).join(" ")} 서버:${quote(path)}` : `scp -r ${remote} 다운로드폴더`);
+    this.showCommand(asAdmin
+      ? `scp -r ${names.map(quote).join(" ")} 서버: && ssh -t 서버 sudo cp -r ${names.map(quote).join(" ")} ${quote(path)}`
+      : up ? `scp -r ${names.map(quote).join(" ")} 서버:${quote(path)}` : `scp -r ${remote} 다운로드폴더`);
   }
 
   private async runTransfer(args: Omit<Parameters<typeof api.transfer>[0], "transferId">, names: string[]) {
@@ -862,7 +911,7 @@ export class FilePane {
     const outcome = await this.runJob(names, verb, 0, (transferId, show) =>
       api.transfer({ ...args, transferId }, ({ done, total, name }: Progress) =>
         show(total ? done / total : 1, `${name} · ${formatSize(done)} / ${formatSize(total)}`)),
-      args.direction === "download" ? " (다운로드 폴더)" : "");
+      args.direction === "download" ? " (다운로드 폴더)" : "", false);
     return outcome;
   }
 
@@ -873,6 +922,8 @@ export class FilePane {
     delay: number,
     run: (id: string, show: (ratio: number | null, text: string) => void) => Promise<Outcome>,
     where = "",
+    /** 실패한 항목을 여기서 알린다. 아니면 부른 쪽이 알린다. */
+    report = true,
   ) {
     const id = crypto.randomUUID();
     const label = describe(names);
@@ -897,7 +948,7 @@ export class FilePane {
       });
       const failed = outcome.failed.length ? `, 실패 ${outcome.failed.length}개` : "";
       finish(outcome.cancelled ? `${label} ${verb} 취소됨` : `${label} ${verb} 완료${where}${failed}`);
-      reportFailures(`${verb}에 실패한 항목이 있습니다`, outcome);
+      if (report) reportFailures(`${verb}에 실패한 항목이 있습니다`, outcome);
       return outcome;
     } catch (e) {
       finish(`${label} ${verb} 실패`);

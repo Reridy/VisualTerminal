@@ -227,7 +227,7 @@ fn parse(output: &str) -> Option<Sample> {
 }
 
 pub async fn sample(server: &Lease) -> Result<Sample> {
-    let output = server.run_with(&script(SAMPLE, &[]), b"", MAX_OUTPUT, Some(Duration::from_secs(10)), None).await?;
+    let output = server.run_with(&script(SAMPLE, &[]), &b""[..], MAX_OUTPUT, Some(Duration::from_secs(10)), None).await?;
     parse(&String::from_utf8_lossy(&output.stdout))
         .ok_or_else(|| AppError::new("failed", format!("서버의 상태를 읽지 못했습니다. {}", output.stderr.trim())))
 }
