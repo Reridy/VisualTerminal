@@ -106,7 +106,12 @@ async function openApp() {
   session = value.sessionId;
   await until("앱 화면", () => js("return !!document.querySelector('#empty')?.textContent"));
 }
-const closeApp = () => s("DELETE", "");
+/** 창이 닫힌 뒤에도 웹뷰 프로세스가 잠시 남아 데이터 폴더에 쓴다. 모두 끝날 때까지 기다린다. */
+async function closeApp() {
+  await s("DELETE", "");
+  await until("앱 종료", () => !run("ps", ["-eo", "stat=,comm="]).split("\n").some((line) =>
+    /^[^Z]\S*\s+(visual-terminal|WebKitNetwork|WebKitWeb(?!Driver))/.test(line)));
+}
 const shot = async (name) => writeFileSync(join(OUT, `${name}.png`), Buffer.from(await s("GET", "/screenshot"), "base64"));
 
 const text = (css) => js("return [...document.querySelectorAll(arguments[0])].filter(e => e.offsetParent || e.closest('dialog')).map(e => e.textContent).join('\\n')", css);
@@ -174,6 +179,11 @@ const waitDialogGone = () => until("창 닫힘", () => js("return !document.quer
 // ---------- 파일 화면 ----------
 const files = ".panel:not([hidden]) .files:not([hidden])";
 const jobs = ".panel:not([hidden]) .transfers";
+/** 작업이 모두 끝나기를 기다렸다가 줄을 지운다. 금방 끝난 작업은 줄이 없을 수 있다. */
+const clearJobs = async () => {
+  await until("작업 끝남", async () => !(await js("return !!document.querySelector(arguments[0] + ' progress')", jobs)));
+  await js("document.querySelectorAll(arguments[0] + ' button').forEach((b) => b.click())", jobs);
+};
 const sha = (path) => createHash("sha256").update(readFileSync(path)).digest("hex");
 async function clickRow(name, times = 1) {
   const el = await until(`'${name}' 파일`, () =>
@@ -1716,7 +1726,7 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
     await click("취소", "dialog");
     await waitText("dialog .failures", "권한이 없습니다");
     await click("닫기", "dialog");
-    await click("지우기", jobs);
+    await clearJobs();
     assert.ok(!existsSync(`${etc}/admin-up`));
     await drop([folder]);
     await waitText("dialog", "관리자 권한으로 올릴까요");
@@ -1727,7 +1737,7 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
     assert.equal(sha(`${etc}/admin-up/안/blob`), sha(join(folder, "안/blob")));
     assert.deepEqual(owned(`${etc}/admin-up/안/blob`), [0, 0o644]);
     assert.deepEqual(owned(`${etc}/admin-up/안/빈`), [0, 0o755]);
-    for (let i = 0; i < 2; i++) await click("지우기", jobs);
+    await clearJobs();
 
     writeFileSync(`${etc}/app.conf`, "old", { mode: 0o640 });
     chownSync(`${etc}/app.conf`, 0, uid);
@@ -1742,7 +1752,7 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
     const backup = readdirSync(`/var/backups/visualterminal${etc}`).find((n) => n.startsWith("app.conf."));
     assert.equal(readFileSync(`/var/backups/visualterminal${etc}/${backup}`, "utf8"), "old");
     await waitDialogGone();
-    for (let i = 0; i < 2; i++) await click("지우기", jobs);
+    await clearJobs();
   });
 
   await test("관리자 5: 취소하거나 접속이 끊겨도 반쪽 파일이 없고 원본이 남는다", async () => {
@@ -1773,7 +1783,7 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
         await click("취소", jobs);
         await waitText(jobs, "취소됨");
         await clean(dir, replacing ? ["huge.bin"] : []);
-        for (let i = 0; i < 2; i++) await click("지우기", jobs);
+        await clearJobs();
       }
       assert.equal(readFileSync(`${dir}/huge.bin`, "utf8"), "원본");
       // 네트워크가 끊긴 것처럼 서버 쪽 접속을 끊는다.
@@ -1827,10 +1837,10 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
     await drop([join(tmp, "mine.txt")]);
     await click("덮어쓰기", "dialog");
     await until("바뀜", () => readFileSync(mine, "utf8") === "new content");
-    await waitText(jobs, "완료");
+    await until("임시 파일 정리", () => !readdirSync(home).some((n) => n.startsWith(".vt-")));
+    await clearJobs();
     await waitDialogGone();
     assert.deepEqual([...owned(mine), statSync(mine).ino], [uid, 0o640, inode]);
-    assert.ok(!readdirSync(home).some((n) => n.startsWith(".vt-")));
     cleanAdminFiles();
     writeFileSync("/etc/sudoers.d/vt-e2e", `${USER} ALL=(ALL) NOPASSWD: ALL\n`, { mode: 0o440 });
   });
