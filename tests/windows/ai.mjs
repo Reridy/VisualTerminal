@@ -2,7 +2,7 @@
 // 프로그램을 실제로 설치하므로 GitHub Actions처럼 버려도 되는 환경에서만 실행한다.
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { connectAi } from "../mcp-client.mjs";
 
@@ -28,26 +28,37 @@ assert.ok(existsSync(bridge) && readdirSync(dir).some((f) => f.startsWith("vt-mc
 assert.equal((await ai.tools()).length, 8);
 console.log("통과  연결 프로그램이 켜져 있어도 다시 설치된다");
 
-// 백신이나 Windows 서비스처럼, 설치 프로그램이 끌 수 없는 프로그램이 앱 파일을 열고 있는 상황을 만든다.
 const main = readdirSync(dir).find((f) => f.endsWith(".exe") && !f.startsWith("vt-mcp") && !f.startsWith("uninstall"));
-const hold = join(process.env.RUNNER_TEMP, "hold.ps1");
-const held = join(process.env.RUNNER_TEMP, "held");
-writeFileSync(hold, `$f = [IO.File]::Open('${join(dir, main)}', 'Open', 'Read', 'ReadWrite, Delete'); New-Item '${held}'; Start-Sleep 600`);
-execFileSync("schtasks", ["/create", "/f", "/tn", "vt-hold", "/ru", "SYSTEM", "/sc", "once", "/st", "00:00", "/tr", `powershell -NoProfile -ExecutionPolicy Bypass -File ${hold}`]);
-execFileSync("schtasks", ["/run", "/tn", "vt-hold"]);
-for (let i = 0; !existsSync(held); i++) {
-  assert.ok(i < 60, "파일을 여는 작업이 시작되지 않았습니다");
-  await sleep(500);
+/** 설치 프로그램이 끌 수 없는 프로그램이 앱 파일을 열고 있는 동안 설치하고 종료 코드를 돌려준다. */
+async function installWhileHeld(program) {
+  const held = join(process.env.RUNNER_TEMP, "held");
+  const script = join(process.env.RUNNER_TEMP, "hold.ps1");
+  rmSync(held, { force: true });
+  writeFileSync(script, `$f = [IO.File]::Open('${join(dir, main)}', 'Open', 'Read', 'ReadWrite, Delete'); New-Item '${held}'; Start-Sleep 600`);
+  execFileSync("schtasks", ["/create", "/f", "/tn", "vt-hold", "/ru", "SYSTEM", "/sc", "once", "/st", "00:00", "/tr", `${program} -NoProfile -ExecutionPolicy Bypass -File ${script}`]);
+  try {
+    execFileSync("schtasks", ["/run", "/tn", "vt-hold"]);
+    for (let i = 0; !existsSync(held); i++) {
+      assert.ok(i < 60, "파일을 여는 작업이 시작되지 않았습니다");
+      await sleep(500);
+    }
+    return spawnSync(installer, ["/S"]).status;
+  } finally {
+    execFileSync("schtasks", ["/end", "/tn", "vt-hold"]);
+    execFileSync("schtasks", ["/delete", "/f", "/tn", "vt-hold"]);
+  }
 }
-// 임시: 배포된 0.11.0에서 문제가 재현되는지 확인
-const old = join(process.env.RUNNER_TEMP, "old-setup.exe");
-writeFileSync(old, Buffer.from(await (await fetch("https://github.com/Reridy/VisualTerminal/releases/download/v0.11.0/VisualTerminal_0.11.0_x64-setup.exe")).arrayBuffer()));
-console.log("0.11.0 설치 종료 코드:", spawnSync(old, ["/S"]).status, readdirSync(dir));
-execFileSync(installer, ["/S"]);
-assert.ok(readdirSync(dir).includes(main) && readdirSync(dir).some((f) => f.startsWith(main.replace(".exe", "-old-"))), String(readdirSync(dir)));
-execFileSync("schtasks", ["/end", "/tn", "vt-hold"]);
-execFileSync("schtasks", ["/delete", "/f", "/tn", "vt-hold"]);
+// 백신이나 Windows 서비스. 0.11.0까지는 여기서 설치가 멈췄다.
+assert.equal(await installWhileHeld("powershell"), 0);
+assert.ok(existsSync(join(dir, main)) && existsSync(bridge), String(readdirSync(dir)));
 console.log("통과  끌 수 없는 프로그램이 앱 파일을 열고 있어도 설치된다");
+
+// 관리자 권한으로 켠 앱. 이름만 같은 프로그램으로 흉내 낸다.
+const fake = join(process.env.RUNNER_TEMP, main);
+copyFileSync(join(process.env.SystemRoot, "System32/WindowsPowerShell/v1.0/powershell.exe"), fake);
+assert.notEqual(await installWhileHeld(fake), 0);
+assert.ok(existsSync(join(dir, main)) && existsSync(bridge), String(readdirSync(dir)));
+console.log("통과  앱을 끌 수 없어 설치를 멈추면 쓰던 파일이 그대로 남는다");
 
 const data = join(process.env.APPDATA, "io.github.reridy.visualterminal");
 mkdirSync(data, { recursive: true });
