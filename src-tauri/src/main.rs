@@ -187,6 +187,17 @@ fn import_key_from_clipboard(keys: State<Keys>, name: String) -> Result<KeyInfo>
     Ok(info)
 }
 
+/// 터미널의 오른쪽 클릭 메뉴에서 붙여넣을 글. 글자가 아닌 것이 복사되어 있으면 빈 글이다.
+/// Linux에서는 이 앱의 화면이 클립보드 내용을 내줄 수 있어, 화면을 멈추지 않도록 다른 스레드에서 읽는다.
+#[tauri::command(async)]
+fn read_clipboard_text() -> Result<String> {
+    match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+        Ok(text) => Ok(text),
+        Err(arboard::Error::ContentNotAvailable) => Ok(String::new()),
+        Err(e) => Err(AppError::new("clipboard", format!("클립보드를 읽지 못했습니다. ({e})"))),
+    }
+}
+
 #[tauri::command]
 fn delete_key(keys: State<Keys>, store: State<Store>, id: String) -> Result<()> {
     let users: Vec<_> = store.hosts()?.into_iter().filter(|h| h.key_id == id).map(|h| h.name).collect();
@@ -750,6 +761,7 @@ fn main() {
             disconnect,
             list_keys,
             generate_key,
+            read_clipboard_text,
             import_key_from_clipboard,
             delete_key,
             install_key_command,
@@ -815,4 +827,17 @@ fn main() {
                 app.state::<Externals>().close_synced();
             }
         });
+}
+
+// Linux 시험 환경에는 화면이 없을 수 있어, 실제로 쓰는 Windows에서만 확인한다.
+#[cfg(all(test, windows))]
+mod tests {
+    #[test]
+    fn reads_windows_clipboard() {
+        let mut clipboard = arboard::Clipboard::new().unwrap();
+        clipboard.set_text("echo 붙여넣기\r\nls").unwrap();
+        assert_eq!(super::read_clipboard_text().unwrap(), "echo 붙여넣기\r\nls");
+        clipboard.clear().unwrap();
+        assert_eq!(super::read_clipboard_text().unwrap(), "");
+    }
 }

@@ -257,6 +257,7 @@ export const api = {
 
   listKeys: () => invoke<KeyInfo[]>("list_keys"),
   generateKey: (name: string) => invoke<KeyInfo>("generate_key", { name }),
+  readClipboardText: () => invoke<string>("read_clipboard_text"),
   importKeyFromClipboard: (name: string) => invoke<KeyInfo>("import_key_from_clipboard", { name }),
   deleteKey: (id: string) => invoke<void>("delete_key", { id }),
   installKeyCommand: (id: string) => invoke<string>("install_key_command", { id }),

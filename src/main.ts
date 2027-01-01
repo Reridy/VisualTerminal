@@ -152,7 +152,7 @@ window.addEventListener("keydown", (e) => {
   if (e.key === "F5" || (e.ctrlKey && e.code === "KeyR")) e.preventDefault();
 });
 window.addEventListener("contextmenu", (e) => {
-  if (!(e.target as Element).closest("input, textarea, [contenteditable=true], code, .xterm")) e.preventDefault();
+  if (!(e.target as Element).closest("input, textarea, [contenteditable=true], code")) e.preventDefault();
 });
 
 $("manage-keys").addEventListener("click", () => void manageKeys());
