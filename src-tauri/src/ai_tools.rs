@@ -101,10 +101,23 @@ pub async fn services(server: &Lease, failed_only: bool) -> Result<String> {
     const LIST: &str = r#"command -v systemctl >/dev/null || exit 40
 timeout 20 systemctl list-units --type=service --all --plain --no-legend --no-pager ${1:+"$1"}"#;
     let found = text(read(server, LIST, &[if failed_only { "--state=failed" } else { "" }]).await?)?;
-    if found.trim().is_empty() {
-        return Ok(if failed_only { "실패한 서비스가 없습니다." } else { "서비스가 없습니다." }.into());
+    let (found, missing) = installed(&found);
+    let note = if missing > 0 { format!("(설치되지 않은 서비스 {missing}개는 뺐습니다.)\n") } else { String::new() };
+    if found.is_empty() {
+        return Ok(format!("{note}{}", if failed_only { "실패한 서비스가 없습니다." } else { "서비스가 없습니다." }));
     }
-    Ok(format!("이름 LOAD ACTIVE SUB 설명\n{}", clip(&found, READ)))
+    Ok(format!("{note}이름 LOAD ACTIVE SUB 설명\n{}", clip(&found, READ)))
+}
+
+/// 다른 서비스가 이름만 언급할 뿐 설치되지 않은 것을 빼고, 몇 개를 뺐는지 센다.
+/// 설치 파일이 지워졌어도 실행 중이거나 실패한 것은 남긴다.
+fn installed(list: &str) -> (String, usize) {
+    let lines: Vec<_> = list.lines().filter(|l| !l.trim().is_empty()).collect();
+    let kept: Vec<_> = lines.iter().copied().filter(|line| {
+        let mut columns = line.split_whitespace().skip(1);
+        (columns.next(), columns.next()) != (Some("not-found"), Some("inactive"))
+    }).collect();
+    (kept.join("\n"), lines.len() - kept.len())
 }
 
 /// 빈칸이나 *처럼 여러 서비스를 뜻하거나, 옵션으로 읽힐 수 있는 이름은 거절한다.
@@ -465,6 +478,16 @@ mod tests {
         }
         assert!(check_folder("/").is_err() && check_folder("//.").is_err() && check_folder("~/a").is_err());
         assert_eq!(check_folder(" /var/www/ ").unwrap(), "/var/www");
+    }
+
+    #[test]
+    fn only_installed_services() {
+        let list = "nginx.service loaded active running 웹 not-found inactive\nold.service not-found inactive dead old.service\n\
+            cron.service loaded inactive dead Cron\ngone.service not-found failed failed gone.service\n\n";
+        let (kept, missing) = installed(list);
+        assert_eq!(missing, 1);
+        assert_eq!(kept.lines().map(|l| l.split('.').next().unwrap()).collect::<Vec<_>>(), ["nginx", "cron", "gone"]);
+        assert_eq!(installed("old.service not-found inactive dead x\n"), (String::new(), 1));
     }
 
     #[test]
