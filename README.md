@@ -44,7 +44,9 @@ npm run e2e:build
 sudo -E env "PATH=$PATH" xvfb-run -a npm run e2e
 ```
 
-설치 파일과 이름 있는 파이프는 GitHub Actions의 Windows에서 `tests/windows/ai.mjs`로 확인한다.
+같은 시험을 GitHub Actions의 Windows에서도 한다(`tests/windows/screen.ps1`). 시험과 SSH 서버는 WSL에서, 앱은 Windows에서 돈다.
+여기서는 실제 키보드, 마우스, 탐색기, 한글 입력기를 쓰는 시험이 더해진다.
+설치 파일과 이름 있는 파이프는 `tests/windows/ai.mjs`, 직전 배포판에서의 업데이트는 `tests/windows/upgrade.mjs`로 확인한다.
 
 ## 배포
 1. `src-tauri/tauri.conf.json`의 버전을 올리고 `CHANGELOG.md`에 같은 버전 항목을 쓴다.

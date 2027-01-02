@@ -42,6 +42,11 @@ jobs:
           UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
       - run: cargo test --locked
         working-directory: src-tauri
+      # 직전 배포판에서 업데이트해도 앱이 다시 켜지고 서버 목록이 남는지 확인한다.
+      - run: node tests/windows/upgrade.mjs
+        timeout-minutes: 6
+        env:
+          GH_TOKEN: ${{ github.token }}
       # 설치 파일에 연결 프로그램이 들어 있는지, AI 앱이 켜 둔 동안에도 다시 설치되는지, 실제 앱과 통신하는지 확인한다.
       - run: node tests/windows/ai.mjs
         timeout-minutes: 5
@@ -51,9 +56,33 @@ jobs:
           path: src-tauri/target/release/bundle/nsis/*.exe
           if-no-files-found: error
 
+  # 화면 시험을 Windows의 앱으로 한 번 더 한다. 시험과 SSH 서버는 WSL에서 돌고, 시험용으로 빌드한 앱만 Windows에서 돈다.
+  windows-screen:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      # 앱이 그대로면 앞서 빌드한 시험용 앱을 다시 쓴다.
+      - id: app
+        uses: actions/cache@v4
+        with:
+          key: e2e-app-${{ hashFiles('src-tauri/**', 'src/**', 'index.html', 'package-lock.json', 'vite.config.ts', 'tests/e2e/build.mjs') }}
+          path: |
+            src-tauri/target/debug/visual-terminal.exe
+            src-tauri/target/debug/vt-mcp.exe
+            tests/e2e/keys
+      - if: steps.app.outputs.cache-hit != 'true'
+        run: npm ci && node tests/e2e/build.mjs
+      - run: pwsh -File tests/windows/screen.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: screenshots-windows, path: tests/e2e/out, if-no-files-found: ignore }
+
   # main에 새 버전 번호가 올라오면 서명해서 배포한다.
   release:
-    needs: [test, windows]
+    needs: [test, windows, windows-screen]
     # 저장소 Settings → Environments → release에서 승인할 사람과 main 브랜치 제한을 정한다.
     environment: release
     if: github.ref == 'refs/heads/main' && vars.TAURI_UPDATER_PUBKEY != ''
