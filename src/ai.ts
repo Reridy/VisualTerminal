@@ -90,13 +90,21 @@ function ask(request: AiRequest) {
   };
 }
 
+/** AI에게 보이는지. 허용했고 접속해 있어야 보인다. */
+function visibility({ grant, connected }: AiHost) {
+  if (!grant) return el("small", {}, "허용 안 함");
+  return connected
+    ? el("small", { className: "ai-seen" }, "지금 AI가 볼 수 있음")
+    : el("small", { className: "ai-away" }, "허용했지만 접속하지 않아 안 보임");
+}
+
 function hostItem(host: AiHost, change: (work: () => Promise<void>) => void) {
   const { grant } = host;
   const set = (next: AiHost["grant"]) => change(() => api.aiSetGrant(host.id, next));
   const see = el("input", { type: "checkbox", checked: !!grant, name: "see" });
   see.addEventListener("change", () => set(see.checked ? { commands: "off", folders: [] } : null));
   const item = el("li", {},
-    el("label", { className: "choice" }, see, el("strong", {}, host.name), el("small", {}, host.connected ? "접속 중" : "접속 안 함")));
+    el("label", { className: "choice" }, see, el("strong", {}, host.name), visibility(host)));
   if (!grant) return item;
 
   const commands = el("select", { name: "commands", disabled: host.root, ariaLabel: `${host.name} 명령 요청` },
@@ -228,7 +236,9 @@ function openSettings(first: AiState, subscribe: (show: (state: AiState) => void
 
   rest.append(
     el("h3", {}, "보여 줄 서버"),
-    el("p", {}, "표시한 서버만, 그 서버에 접속해 둔 동안에만 AI가 상태, 서비스 로그, 설치된 앱을 볼 수 있습니다."),
+    el("p", {}, "표시한 서버의 상태, 서비스 로그, 설치된 앱을 AI가 볼 수 있습니다. ",
+      el("strong", {}, "이 앱에서 그 서버에 접속해 둔 동안에만 보입니다."),
+      " 표시했지만 접속하지 않은 서버는 이름만 AI에게 알려 줍니다."),
     hosts,
     el("h3", {}, "연결한 AI 앱"),
     connections,
@@ -276,14 +286,18 @@ export function startAi(root: HTMLElement) {
   const status = el("span", { className: "ai-status" });
   const problem = el("p", { className: "error", hidden: true });
   const running = el("ul", { className: "ai-running" });
-  root.append(status, open, problem, running);
+  const hint = el("p", { className: "ai-away", hidden: true }, "서버에 접속해야 AI가 볼 수 있습니다");
+  root.append(status, open, hint, problem, running);
   root.setAttribute("role", "status");
   const watchers = new Set<(state: AiState) => void>();
 
   let shown: ReturnType<typeof ask> | null = null;
   const show = (state: AiState) => {
     const allowed = state.connections.filter((c) => c.access === "allowed").length;
-    status.textContent = !state.enabled ? "꺼짐" : allowed ? `AI 앱 ${allowed}개 연결됨` : "켜짐";
+    const granted = state.hosts.filter((h) => h.grant);
+    const seen = granted.filter((h) => h.connected).length;
+    status.textContent = !state.enabled ? "꺼짐" : allowed ? `AI 앱 ${allowed}개 연결됨 · 서버 ${seen}대 보임` : "켜짐";
+    hint.hidden = !state.enabled || !allowed || !granted.length || seen > 0;
     root.classList.toggle("on", state.enabled);
     problem.textContent = state.problem ?? "";
     problem.hidden = !state.problem;
@@ -315,4 +329,5 @@ export function startAi(root: HTMLElement) {
     }
   };
   void listen("ai", refresh).then(refresh);
+  return refresh;
 }

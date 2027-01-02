@@ -138,6 +138,8 @@ async function refresh() {
     await notify("서버 목록을 불러오지 못했습니다", toAppError(e).message);
   }
   $("hosts").replaceChildren(...hosts.map(hostItem));
+  // 서버 정보가 바뀌면 AI에게 허용한 것이 풀릴 수 있다.
+  void refreshAi();
 }
 
 // 끌어다 놓은 파일의 실제 경로는 브라우저 이벤트가 아니라 Tauri 이벤트로만 받을 수 있다.
@@ -175,7 +177,7 @@ void getCurrentWindow().onCloseRequested(async (event) => {
   if (ok) await getCurrentWindow().destroy();
 });
 
-startAi($("ai"));
+const refreshAi = startAi($("ai"));
 startUpdates($("update"), () => terminals().some((t) => t.connected), unsaved);
 $("add-host").addEventListener("click", () => void edit());
 void refresh();

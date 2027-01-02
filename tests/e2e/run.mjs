@@ -2538,6 +2538,9 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
   const lastLog = () => JSON.parse(readFileSync(join(pc.data, "ai-log.json"), "utf8")).at(-1);
   let ai;
   const S = { server: "편집 서버" };
+  const servers = async (from) => JSON.parse((await from.call("list_servers")).text);
+  const seeBox = (name) => js("[...document.querySelectorAll(arguments[0] + ' .ai-hosts li')].find(l => l.querySelector('strong').textContent === arguments[1]).querySelector('[name=see]').click()", aiSettings, name);
+  const waitSeen = (name, state) => until(`${name}: ${state}`, () => js("return [...document.querySelectorAll(arguments[0] + ' .ai-hosts li')].find(l => l.querySelector('strong').textContent === arguments[1]).querySelector('small').textContent === arguments[2]", aiSettings, name, state));
 
   await test("AI 1·3: 꺼져 있으면 볼 수 없고, 켜도 연결마다 허용받고 허용한 서버만 보인다", async () => {
     await browse(home);
@@ -2560,12 +2563,13 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
     await openAi();
     await click("허용", aiSettings);
     await waitText("#ai", "1개 연결됨");
-    assert.match((await ai.call("list_servers")).text, /볼 수 있는 서버가 없습니다/);
+    const none = await servers(ai);
+    assert.deepEqual([none.servers, none.not_connected], [[], []]);
+    assert.match(none.note, /허용한 서버가 없습니다/);
     assert.match((await ai.call("server_status", S)).text, /그런 서버가 없습니다/);
     await js("[...document.querySelectorAll(arguments[0] + ' .ai-hosts li')].find(l => l.textContent.includes('편집 서버')).querySelector('[name=see]').click()", aiSettings);
     await waitText(aiSettings, "명령 요청");
-    const servers = JSON.parse((await ai.call("list_servers")).text);
-    assert.deepEqual(servers.map((s) => [s.name, s.user, s.commands, s.folders]), [["편집 서버", USER, false, []]]);
+    assert.deepEqual((await servers(ai)).servers.map((s) => [s.name, s.user, s.commands, s.folders]), [["편집 서버", USER, false, []]]);
     await closeAi();
 
     // 새 연결은 다시 묻는다. 새 규격(2026-07-28)으로 말하는 AI 앱도 된다.
@@ -2582,18 +2586,82 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
     other.close();
   });
 
-  await test("AI 4: 상태, 서비스, 로그, 설치된 앱을 본다", async () => {
+  await test("AI 14·15·16: 접속해야 보인다고 알리고, 접속하지 않은 서버는 이름만, 허용하지 않은 서버는 아무것도 알려 주지 않는다", async () => {
+    const [seen, away, off] = ["지금 AI가 볼 수 있음", "허용했지만 접속하지 않아 안 보임", "허용 안 함"];
+    const hinted = (on) => until(`접속 안내 ${on}`, () => js("return !document.querySelector('#ai .ai-away').hidden === arguments[0]", on));
+    await waitText("#ai", "AI 앱 1개 연결됨 · 서버 1대 보임");
+    await openAi();
+    await seeBox("Ed25519 키");
+    await waitSeen("Ed25519 키", away);
+    await waitSeen("편집 서버", seen);
+    await waitSeen("RSA 키", off);
+    await shot("16-visible");
+    const reply = (await ai.call("list_servers")).text;
+    const list = JSON.parse(reply);
+    assert.deepEqual([list.servers.map((s) => s.name), list.not_connected], [["편집 서버"], ["Ed25519 키"]]);
+    assert.match(list.note, /접속해 달라고/);
+    assert.ok(!reply.includes("RSA 키") && !reply.includes("127.0.0.1"), reply);
+    const refused = (server) => ai.call("server_status", { server }).then((r) => (assert.ok(r.error), r.text));
+    assert.match(await refused("Ed25519 키"), /'Ed25519 키' 서버는 허용됐지만 지금 접속해 있지 않아/);
+    assert.equal(await refused("RSA 키"), await refused("없는 서버"), "허용하지 않은 서버가 있다는 사실도 알 수 없어야 한다");
+
+    // 창을 열어 둔 채 연결이 끊겨도 바로 바뀐다.
+    await hinted(false);
+    run("pkill", ["-KILL", "-u", USER, "sshd"]);
+    await waitSeen("편집 서버", away);
+    await waitText("#ai", "서버 0대 보임");
+    await hinted(true);
+    assert.deepEqual((await servers(ai)).not_connected.toSorted(), ["Ed25519 키", "편집 서버"]);
+    await seeBox("Ed25519 키");
+    await waitSeen("Ed25519 키", off);
+    await closeAi();
+    await shot("16-away");
+
+    await click("다시 접속");
+    await waitText("#ai", "서버 1대 보임");
+    await hinted(false);
+    await closeTab(true);
+    await waitText("#ai", "서버 0대 보임");
+    await browse(home);
+    await waitText("#ai", "서버 1대 보임");
+  });
+
+  await test("AI 4·17·18: 상태, 서비스, 로그, 설치된 앱을 본다", async () => {
     const aiBin = `${home}/ai-bin`;
     mkdirSync(aiBin, { recursive: true });
     // 시험 환경에는 systemd가 없어 받은 인자를 보여주는 가짜를 쓴다.
     for (const name of ["systemctl", "journalctl"]) writeFileSync(`${aiBin}/${name}`, `#!/bin/sh\necho "${name} $*"\n`, { mode: 0o755 });
+    const units = ["ssh.service loaded active running OpenSSH", "ghost.service not-found inactive dead ghost.service", "off.service loaded inactive dead 꺼 둔 것"];
+    writeFileSync(`${aiBin}/systemctl`, `#!/bin/sh\necho "systemctl $*"\n[ "$1" != list-units ] || printf '%s\\n' ${units.map((u) => `'${u}'`).join(" ")}\n`);
     writeFileSync(`${home}/.bashrc`, `${readFileSync(`${home}/.bashrc`, "utf8")}PATH=${aiBin}:$PATH\n`);
     const status = await ai.call("server_status", S);
     const value = JSON.parse(status.text.slice(status.text.indexOf("\n")));
     const total = Number(run("free", ["-b"]).split("\n")[1].split(/\s+/)[1]);
     assert.equal(value.memory.total_bytes, total);
     assert.ok(value.cpu_percent >= 0 && value.cpu_percent <= 100 && value.top_by_memory.length > 0 && value.disks.length > 0, status.text);
-    assert.match((await ai.call("list_services", { ...S, failed_only: true })).text, /--type=service.*--state=failed/);
+    // 상태를 재는 사이에 AI의 다른 조회가 돌면 그 부하까지 CPU 사용률에 들어간다. 언제 돌았는지 적는 가짜로 확인한다.
+    const mark = (name) => `echo "${name} $(date +%s%N)" >> ~/ai-times`;
+    writeFileSync(`${aiBin}/getconf`, `#!/bin/sh\n${mark("cpu")}\nexec /usr/bin/getconf "$@"\n`, { mode: 0o755 });
+    writeFileSync(`${aiBin}/journalctl`, `#!/bin/sh\n${mark("start")}\ntimeout 1.5 sh -c 'while :; do :; done'\n${mark("end")}\n`, { mode: 0o755 });
+    const cpu = async (reply) => JSON.parse((await reply).text.split("\n").slice(1).join("\n")).cpu_percent;
+    const alone = await cpu(ai.call("server_status", S));
+    rmSync(`${home}/ai-times`);
+    const logsNow = () => ai.call("service_logs", { ...S, service: "nginx.service" });
+    const [, together] = await Promise.all([logsNow(), cpu(ai.call("server_status", S)), logsNow(), logsNow()]);
+    console.log(`      CPU 혼자 잴 때 ${alone}%, 다른 조회 셋과 함께 ${together}%`);
+    const times = readFileSync(`${home}/ai-times`, "utf8").trim().split("\n").map((l) => l.split(" "));
+    const when = (name) => times.filter(([n]) => n === name).map(([, t]) => Number(t)).sort((x, y) => x - y);
+    const [from, to] = when("cpu");
+    const busy = times.filter(([n]) => n === "start").length;
+    assert.equal(busy, 3);
+    // 재기 시작할 때 끝나지 않은 조회도, 재는 사이에 시작한 조회도 없어야 한다.
+    const before = (name, t) => when(name).filter((x) => x < t).length;
+    assert.equal(before("start", to), before("end", from), JSON.stringify(times));
+    writeFileSync(`${aiBin}/journalctl`, '#!/bin/sh\necho "journalctl $*"\n', { mode: 0o755 });
+    const services = (await ai.call("list_services", { ...S, failed_only: true })).text;
+    assert.match(services, /--type=service.*--state=failed/);
+    assert.match(services, /설치되지 않은 서비스 1개는 뺐습니다/);
+    assert.ok(services.includes("ssh.service") && services.includes("off.service") && !services.includes("ghost"), services);
     const logs = (await ai.call("service_logs", { ...S, service: "nginx.service", lines: 20, errors_only: true })).text;
     assert.match(logs, /systemctl show .* -- nginx\.service/);
     assert.match(logs, /journalctl .*-n 20 -u nginx\.service -p err/);
@@ -2652,7 +2720,7 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
     assert.match((await command("id")).text, /명령 요청을 켜지 않았습니다/);
     await openAi();
     await chooseCommands("ask");
-    await until("저장", async () => JSON.parse((await ai.call("list_servers")).text)[0].commands);
+    await until("저장", async () => (await servers(ai)).servers[0].commands);
     await closeAi();
 
     let call = command(`rm -f ${home}/ai-gone; echo 됐다; echo 오류 >&2; exit 3`, "안 쓰는 파일을\n지우려고");
@@ -2758,7 +2826,7 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
     let call = ai.call("list_servers");
     await waitText(aiAsk, "시험 AI");
     await decide("허용");
-    assert.equal(JSON.parse((await call).text).length, 1);
+    assert.equal(JSON.parse((await call).text).servers.length, 1);
     await openAi();
     await js("document.querySelectorAll(arguments[0] + ' details').forEach(d => d.open = true)", aiSettings);
     await waitText(aiSettings, "claude mcp add --transport stdio --scope user visualterminal");
@@ -2777,7 +2845,8 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
     await type("dialog [name=address]", "localhost");
     await click("저장", "dialog");
     await waitDialogGone();
-    assert.match((await ai.call("list_servers")).text, /볼 수 있는 서버가 없습니다/);
+    assert.match((await servers(ai)).note, /허용한 서버가 없습니다/);
+    await waitText("#ai", "서버 0대 보임");
     await hostButton("편집 서버", "수정");
     await type("dialog [name=address]", "127.0.0.1");
     await click("저장", "dialog");

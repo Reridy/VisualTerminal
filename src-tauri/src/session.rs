@@ -15,7 +15,7 @@ use serde::Serialize;
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tokio::{io::AsyncRead, sync::{
     mpsc::{unbounded_channel, UnboundedSender},
-    OnceCell,
+    Notify, OnceCell,
 }};
 
 use zeroize::Zeroizing;
@@ -245,7 +245,7 @@ struct Session {
 }
 
 #[derive(Default)]
-pub struct Sessions(Mutex<HashMap<String, Session>>);
+pub struct Sessions(Mutex<HashMap<String, Session>>, Arc<Notify>);
 
 impl Sessions {
     fn with(&self, id: &str, f: impl FnOnce(&Session)) {
@@ -270,7 +270,13 @@ impl Sessions {
     pub fn close(&self, id: &str) {
         if let Some(session) = self.0.lock().unwrap().remove(id) {
             let _ = session.control.send(Control::Close);
+            self.1.notify_one();
         }
+    }
+
+    /// 터미널이 열리거나 끝날 때 울린다. 기다리는 곳은 하나여야 한다.
+    pub fn changed(&self) -> Arc<Notify> {
+        self.1.clone()
     }
 
     fn connection(&self, id: &str) -> Result<Arc<Connection>> {
@@ -308,7 +314,9 @@ impl Sessions {
         let mut found: Vec<(String, Host)> = vec![];
         for (id, session) in self.0.lock().unwrap().iter() {
             let connection = &session.connection;
-            if !connection.handle.is_closed() && found.iter().all(|(_, h)| *h != connection.host) {
+            // 터미널이 끝나면 control을 받는 쪽이 사라진다. 그 탭이 남아 있어도 접속한 것이 아니다.
+            let open = !session.control.is_closed() && !connection.handle.is_closed();
+            if open && found.iter().all(|(_, h)| *h != connection.host) {
                 found.push((id.clone(), connection.host.clone()));
             }
         }
@@ -368,6 +376,7 @@ impl Sessions {
         let (input, mut input_rx) = unbounded_channel();
         let (control, mut control_rx) = unbounded_channel();
         let lease = Lease::new(connection.clone());
+        let changed = self.changed();
 
         // 입력과 출력을 다른 작업으로 나눈다. 큰 붙여넣기로 쓰기가 막혀도 출력은 계속 읽힌다.
         tauri::async_runtime::spawn(async move {
@@ -408,10 +417,13 @@ impl Sessions {
             }
             let _ = on_closed.send(if exited { Closed::Exited } else { Closed::Lost });
             drop(lease);
+            drop(control_rx);
+            changed.notify_one();
         });
 
         let id = uuid::Uuid::new_v4().to_string();
         self.0.lock().unwrap().insert(id.clone(), Session { input, control, connection });
+        self.1.notify_one();
         Ok(id)
     }
 }
