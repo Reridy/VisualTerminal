@@ -71,3 +71,49 @@ export const confirmDanger = (title: string, message: string, confirm: string) =
 
 export const notify = (title: string, message: string) =>
   showDialog<never>({ title, body: [el("p", {}, message)] });
+
+export interface MenuItem {
+  label: string;
+  /** 오른쪽에 보여줄 단축키 */
+  hint?: string;
+  disabled?: boolean;
+  run: () => void;
+}
+
+/** 오른쪽 클릭 메뉴. null은 구분선이다. */
+export function showMenu(x: number, y: number, items: (MenuItem | null)[]) {
+  document.querySelector<HTMLElement>(".menu")?.hidePopover();
+  const before = document.activeElement as HTMLElement | null;
+  const menu = el("div", { className: "menu", popover: "auto" }, ...items.map((item) => {
+    if (!item) return el("hr");
+    const b = button("", () => {
+      menu.hidePopover();
+      item.run();
+    });
+    b.append(el("span", {}, item.label), el("kbd", {}, item.hint ?? ""));
+    b.setAttribute("role", "menuitem");
+    b.disabled = !!item.disabled;
+    return b;
+  }));
+  menu.setAttribute("role", "menu");
+  menu.addEventListener("keydown", (e) => {
+    const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
+    if (!step) return;
+    e.preventDefault();
+    const enabled = [...menu.querySelectorAll<HTMLButtonElement>("button:enabled")];
+    const at = enabled.indexOf(document.activeElement as HTMLButtonElement);
+    enabled.at((at + step) % enabled.length)?.focus();
+  });
+  menu.addEventListener("toggle", (e) => {
+    if (e.newState === "closed") menu.remove();
+  });
+  document.body.append(menu);
+  menu.showPopover();
+  menu.style.left = `${Math.max(0, Math.min(x, innerWidth - menu.offsetWidth - 4))}px`;
+  menu.style.top = `${Math.max(0, Math.min(y, innerHeight - menu.offsetHeight - 4))}px`;
+  menu.querySelector<HTMLButtonElement>("button:enabled")?.focus({ preventScroll: true });
+  // 고른 동작이 창을 띄우지 않으면 원래 있던 곳에서 단축키를 이어 쓸 수 있게 한다.
+  menu.addEventListener("beforetoggle", (e) => {
+    if (e.newState === "closed" && before?.isConnected) before.focus({ preventScroll: true });
+  });
+}

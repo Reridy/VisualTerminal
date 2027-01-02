@@ -1,6 +1,7 @@
 import { open } from "@tauri-apps/plugin-dialog";
-import { api, toAppError, type Host } from "./api";
+import { api, toAppError, type Host, type KeyInfo } from "./api";
 import { button, el, showDialog } from "./dom";
+import { manageKeys } from "./keys";
 
 function field(label: string, input: HTMLElement, hint = "") {
   return el("label", { className: "field" }, el("span", {}, label), input, el("small", {}, hint));
@@ -28,6 +29,7 @@ export async function editHost(host?: Host): Promise<Host | null> {
     {},
     el("legend", {}, "로그인 방식"),
     radio("password", "비밀번호"),
+    radio("stored", "앱에 보관한 SSH 키"),
     radio("key", "SSH 키 파일"),
   );
   const pick = button("파일 선택", async () => {
@@ -39,8 +41,25 @@ export async function editHost(host?: Host): Promise<Host | null> {
     el("div", { className: "row" }, keyPath, pick),
     "이름 끝에 .pub이 없는 개인 키를 선택하세요.",
   );
+  const keyId = el("select", { name: "keyId" });
+  const fillKeys = (keys: KeyInfo[], selected: string) => {
+    keyId.replaceChildren(
+      el("option", { value: "" }, keys.length ? "키를 고르세요" : "보관한 키가 없습니다"),
+      ...keys.map((k) => el("option", { value: k.id }, k.name)),
+    );
+    keyId.value = keys.some((k) => k.id === selected) ? selected : "";
+  };
+  fillKeys(await api.listKeys().catch(() => []), host?.keyId ?? "");
+  const manage = button("키 관리", async () => {
+    const added = await manageKeys();
+    fillKeys(await api.listKeys().catch(() => []), added ?? keyId.value);
+  });
+  const storedField = field("SSH 키", el("div", { className: "row" }, keyId, manage));
   const chosen = () => auth.querySelector<HTMLInputElement>("input:checked")!.value as Host["auth"];
-  const sync = () => (keyField.hidden = chosen() !== "key");
+  const sync = () => {
+    keyField.hidden = chosen() !== "key";
+    storedField.hidden = chosen() !== "stored";
+  };
   auth.addEventListener("change", sync);
   sync();
 
@@ -49,6 +68,7 @@ export async function editHost(host?: Host): Promise<Host | null> {
     el("div", { className: "row" }, field("주소", address), field("포트", port)),
     field("사용자", user),
     auth,
+    storedField,
     keyField,
   ];
 
@@ -79,6 +99,7 @@ export async function editHost(host?: Host): Promise<Host | null> {
         user: user.value,
         auth: chosen(),
         keyPath: keyPath.value,
+        keyId: chosen() === "stored" ? keyId.value : "",
       }),
   });
 }

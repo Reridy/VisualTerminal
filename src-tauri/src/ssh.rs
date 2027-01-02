@@ -17,9 +17,11 @@ use russh::{
     MethodKind, MethodSet, Preferred,
 };
 use tokio::net::{lookup_host, TcpStream};
+use zeroize::Zeroizing;
 
 use crate::{
     error::{AppError, HostKeyInfo, Result},
+    keys::{is_encrypted, Keys},
     store::{AuthKind, Host},
 };
 
@@ -56,23 +58,31 @@ pub type Handle = client::Handle<Client>;
 
 /// 인증에 쓸 자료. 네트워크에 접속하기 전에 준비해서, 빠진 것이 있으면 먼저 알린다.
 pub enum Credential {
-    Password(String),
+    Password(Zeroizing<String>),
     Key(Arc<PrivateKey>),
 }
 
 impl Credential {
-    pub fn prepare(host: &Host, secret: Option<&str>) -> Result<Self> {
+    pub fn prepare(host: &Host, secret: Option<&str>, stored: &Keys) -> Result<Self> {
         match host.auth {
             AuthKind::Password => secret
-                .map(|s| Self::Password(s.to_owned()))
+                .map(|s| Self::Password(Zeroizing::new(s.to_owned())))
                 .ok_or_else(|| AppError::new("password_required", "비밀번호를 입력해 주세요.")),
-            AuthKind::Key => load_key(&host.key_path, secret).map(|k| Self::Key(Arc::new(k))),
+            AuthKind::Key if host.key_path.is_empty() => {
+                Err(AppError::new("key_missing", "이 PC에서 쓸 SSH 키를 아직 고르지 않았습니다. 서버를 수정해 키를 골라 주세요."))
+            }
+            AuthKind::Key => Self::key(&read_key_file(&host.key_path)?, secret),
+            AuthKind::Stored => Self::key(&stored.open(&host.key_id)?, secret),
         }
+    }
+
+    fn key(text: &str, passphrase: Option<&str>) -> Result<Self> {
+        decode_key(text, passphrase).map(|k| Self::Key(Arc::new(k)))
     }
 }
 
-fn load_key(path: &str, passphrase: Option<&str>) -> Result<PrivateKey> {
-    let text = std::fs::read_to_string(path).map_err(|e| {
+fn read_key_file(path: &str) -> Result<Zeroizing<String>> {
+    let text = std::fs::read_to_string(path).map(Zeroizing::new).map_err(|e| {
         let why = match e.kind() {
             ErrorKind::NotFound => "파일이 없습니다",
             ErrorKind::PermissionDenied => "읽을 권한이 없습니다",
@@ -87,19 +97,18 @@ fn load_key(path: &str, passphrase: Option<&str>) -> Result<PrivateKey> {
             "선택한 파일은 공개 키입니다. 이름 끝에 .pub이 없는 개인 키를 선택해 주세요.",
         ));
     }
-    // 암호 없이 먼저 열어 본다. 실패 원인이 '암호 필요'인지 '파일 문제'인지 구분하기 위해서다.
-    match keys::decode_secret_key(&text, None) {
-        Ok(key) if !key.is_encrypted() => return Ok(key),
-        Ok(_) | Err(keys::Error::KeyIsEncrypted) => {}
-        Err(_) if text.contains("ENCRYPTED") || text.starts_with("PuTTY-User-Key-File") => {}
-        Err(e) => {
-            return Err(AppError::new("key_file", format!("SSH 키 형식을 읽을 수 없습니다. ({e})")))
-        }
+    Ok(text)
+}
+
+fn decode_key(text: &str, passphrase: Option<&str>) -> Result<PrivateKey> {
+    if !is_encrypted(text) {
+        return keys::decode_secret_key(text, None)
+            .map_err(|e| AppError::new("key_file", format!("SSH 키 형식을 읽을 수 없습니다. ({e})")));
     }
     let Some(passphrase) = passphrase else {
         return Err(AppError::new("passphrase_required", "이 SSH 키에는 암호가 걸려 있습니다."));
     };
-    keys::decode_secret_key(&text, Some(passphrase))
+    keys::decode_secret_key(text, Some(passphrase))
         .map_err(|_| AppError::new("passphrase_wrong", "SSH 키의 암호가 맞지 않습니다."))
 }
 
@@ -163,17 +172,25 @@ fn preferred(trusted: Option<&PublicKey>) -> Preferred {
     preferred
 }
 
-pub async fn connect(host: &Host, known: Option<&str>, credential: Credential) -> Result<Handle> {
+/// peer는 다른 PC에서 확인한 지문이다. 같아도 저절로 믿지 않고, 다르면 접속을 막는다.
+pub async fn connect(
+    host: &Host,
+    known: Option<&str>,
+    peer: Option<&str>,
+    credential: Credential,
+) -> Result<Handle> {
     let trusted = known
         .map(PublicKey::from_openssh)
         .transpose()
         .map_err(|e| AppError::storage("저장된 서버 지문이 손상되었습니다.", e))?;
     let mut config = client::Config::default();
-    config.preferred = preferred(trusted.as_ref());
+    let peer = peer.filter(|_| trusted.is_none()).and_then(|k| PublicKey::from_openssh(k).ok());
+    config.preferred = preferred(trusted.as_ref().or(peer.as_ref()));
     config.keepalive_interval = Some(Duration::from_secs(15));
     config.keepalive_max = 3;
     let config = Arc::new(config);
     let rejected = Arc::new(Mutex::new(None));
+    let previous = trusted.as_ref().map(|k| k.fingerprint(HashAlg::Sha256).to_string());
     let handler = Client { trusted, rejected: rejected.clone() };
 
     let stream = tcp(&host.address, host.port).await?;
@@ -190,7 +207,7 @@ pub async fn connect(host: &Host, known: Option<&str>, credential: Credential) -
         Ok(handle) => handle,
         Err(e) => {
             return Err(match rejected.lock().unwrap().take() {
-                Some(key) => host_key_error(key, known.is_some())?,
+                Some(key) => host_key_error(key, previous, peer)?,
                 None => AppError::new(
                     "handshake",
                     format!("SSH 연결을 시작하지 못했습니다. 이 포트가 SSH 서버인지 확인해 주세요. ({e})"),
@@ -203,18 +220,30 @@ pub async fn connect(host: &Host, known: Option<&str>, credential: Credential) -
     Ok(handle)
 }
 
-fn host_key_error(key: PublicKey, was_known: bool) -> Result<AppError> {
+fn host_key_error(key: PublicKey, previous: Option<String>, peer: Option<PublicKey>) -> Result<AppError> {
+    let was_known = previous.is_some();
+    let peer_matches = peer.as_ref().map(|p| p.key_data() == key.key_data());
+    let previous = previous.or_else(|| {
+        peer.filter(|_| peer_matches == Some(false)).map(|p| p.fingerprint(HashAlg::Sha256).to_string())
+    });
     let info = HostKeyInfo {
         algorithm: key.algorithm().to_string(),
         fingerprint: key.fingerprint(HashAlg::Sha256).to_string(),
         key: key
             .to_openssh()
             .map_err(|e| AppError::new("handshake", format!("서버 키를 읽지 못했습니다. ({e})")))?,
+        previous,
+        peer: peer_matches,
     };
     let (code, message) = if was_known {
         (
             "host_key_changed",
             "서버의 지문이 저장된 것과 달라서 접속을 막았습니다. 서버를 다시 설치했거나, 누군가 중간에서 서버인 척하고 있을 수 있습니다.",
+        )
+    } else if peer_matches == Some(false) {
+        (
+            "host_key_changed",
+            "서버의 지문이 다른 PC에서 확인한 것과 달라서 접속을 막았습니다. 서버를 다시 설치했거나, 누군가 중간에서 서버인 척하고 있을 수 있습니다.",
         )
     } else {
         ("host_key_unknown", "처음 접속하는 서버입니다.")
