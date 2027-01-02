@@ -47,7 +47,7 @@ fn tools() -> Vec<Tool> {
     };
     let server = json!({ "type": "string", "description": "list_servers가 알려 준 서버의 이름이나 id" });
     vec![
-        tool("list_servers", "서버 목록", "servers는 지금 볼 수 있는 서버로, 볼 수 있는 폴더와 명령을 요청할 수 있는지도 알려 준다. not_connected는 허용됐지만 접속해 있지 않아 볼 수 없는 서버의 이름.", json!({}), &[]),
+        tool("list_servers", "서버 목록", "servers는 지금 볼 수 있는 서버로, 볼 수 있는 폴더와 명령을 요청할 수 있는지도 알려 준다. files가 listed면 folders 안의 파일만, ask면 그 밖의 파일도 사용자가 확인하면, all이면 모든 파일을 볼 수 있다. not_connected는 허용됐지만 접속해 있지 않아 볼 수 없는 서버의 이름.", json!({}), &[]),
         tool("server_status", "시스템 상태", "CPU, 메모리, 디스크 사용량, 켜져 있던 시간, CPU와 메모리를 많이 쓰는 프로세스.", json!({ "server": server }), &["server"]),
         tool("list_services", "서비스 목록", "systemd 서비스의 이름과 상태. 설치되지 않은 것은 개수만 알려 준다.", json!({
             "server": server,
@@ -64,11 +64,11 @@ fn tools() -> Vec<Tool> {
             "show": { "type": "string", "enum": ["updates", "installed"] },
             "query": { "type": "string", "description": "installed에서 이름이나 설명으로 찾는다. 없으면 직접 설치한 것만" },
         }), &["server", "show"]),
-        tool("list_folder", "폴더 보기", "사용자가 허용한 폴더 안의 파일 목록.", json!({
+        tool("list_folder", "폴더 보기", "폴더 안의 파일 목록. 사용자가 허용한 폴더 밖이면 사용자가 VisualTerminal에서 확인해야 해서 몇 분 걸리거나 거절될 수 있다.", json!({
             "server": server,
             "path": { "type": "string", "description": "/로 시작하는 전체 경로" },
         }), &["server", "path"]),
-        tool("read_file", "파일 읽기", "사용자가 허용한 폴더 안의 글자 파일을 한 번에 50000바이트까지 읽는다.", json!({
+        tool("read_file", "파일 읽기", "글자 파일을 한 번에 50000바이트까지 읽는다. 사용자가 허용한 폴더 밖이면 사용자가 VisualTerminal에서 확인해야 해서 몇 분 걸리거나 거절될 수 있다.", json!({
             "server": server,
             "path": { "type": "string", "description": "/로 시작하는 전체 경로" },
             "offset": { "type": "integer", "description": "몇 바이트 뒤부터 읽을지. 음수면 끝에서부터 센다(예: 로그의 마지막 부분은 -50000). 기본 0" },

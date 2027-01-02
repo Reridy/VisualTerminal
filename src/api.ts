@@ -56,20 +56,25 @@ export interface SyncReport {
 /** AI가 낸 명령을 받지 않음 / 앱에서 매번 확인 / AI 앱의 확인에 맡김 */
 export type AiCommands = "off" | "ask" | "trust";
 
+export type AiFiles = "listed" | "ask" | "all";
+export type AiAnswer = "no" | "yes" | "always";
+
 export interface AiHost {
   id: string;
   name: string;
   login: string;
   root: boolean;
   connected: boolean;
-  grant: { commands: AiCommands; folders: string[] } | null;
+  grant: { commands: AiCommands; files: AiFiles; folders: string[] } | null;
 }
 
 export interface AiRequest {
   id: number;
   client: string;
-  /** null이면 연결을 허용할지 묻는 것이다. */
+  /** command와 file이 모두 null이면 연결을 허용할지 묻는 것이다. */
   command: { server: string; user: string; command: string; reason: string; warnings: string[] } | null;
+  /** path는 실제 위치다. asked는 AI가 요청한 경로가 그와 다를 때만 있다. folder는 계속 허용할 때 추가할 폴더다. */
+  file: { server: string; user: string; path: string; asked: string | null; list: boolean; folder: string | null } | null;
 }
 
 export interface AiState {
@@ -404,7 +409,7 @@ export const api = {
   aiClearLog: () => invoke<void>("ai_clear_log"),
   aiEnable: (on: boolean) => invoke<void>("ai_enable", { on }),
   aiSetGrant: (id: string, grant: AiHost["grant"]) => invoke<void>("ai_set_grant", { id, grant }),
-  aiAnswer: (id: number, allow: boolean) => invoke<void>("ai_answer", { id, allow }),
+  aiAnswer: (id: number, answer: AiAnswer) => invoke<void>("ai_answer", { id, answer }),
   aiConnection: (id: number, allow: boolean) => invoke<void>("ai_connection", { id, allow }),
   aiStop: (id: number) => invoke<void>("ai_stop", { id }),
   aiSetup: () => invoke<string>("ai_setup"),

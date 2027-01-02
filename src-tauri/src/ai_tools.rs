@@ -175,21 +175,117 @@ fn inside(path: &str, folder: &str) -> bool {
     folder != "/" && path.strip_prefix(folder).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-/// 허용할 폴더를 정리한다. 전체 경로가 아니거나 서버 전체면 거절한다.
-pub fn check_folder(path: &str) -> Result<String> {
+/// 전체 경로를 정리한다. 전체 경로가 아니거나 보이지 않는 문자가 있으면 없다.
+pub fn tidy(path: &str) -> Option<String> {
     let path = path.trim();
     if !path.starts_with('/') || path.split('/').any(|p| p == "..") || path.chars().any(hidden) {
-        return Err(AppError::new("invalid", "폴더는 /로 시작하는 전체 경로로 적어 주세요. 예: /var/www"));
+        return None;
     }
     let parts: Vec<_> = path.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
-    if parts.is_empty() {
-        return Err(AppError::new("invalid", "서버 전체(/)는 허용할 수 없습니다. 필요한 폴더만 골라 주세요."));
-    }
-    Ok(format!("/{}", parts.join("/")))
+    Some(format!("/{}", parts.join("/")))
 }
 
+/// 허용할 폴더를 정리한다. 전체 경로가 아니거나 서버 전체면 거절한다.
+pub fn check_folder(path: &str) -> Result<String> {
+    let path = tidy(path).ok_or_else(|| AppError::new("invalid", "폴더는 /로 시작하는 전체 경로로 적어 주세요. 예: /var/www"))?;
+    if path == "/" {
+        return Err(AppError::new("invalid", "서버 전체(/)는 허용할 수 없습니다. 필요한 폴더만 골라 주세요."));
+    }
+    if system(&path) {
+        return Err(AppError::new("invalid", SYSTEM));
+    }
+    Ok(path)
+}
+
+const SYSTEM: &str = "/proc, /sys, /dev에는 실행 중인 프로그램의 비밀이 드러날 수 있어 AI에 보여주지 않습니다.";
+
+fn system(path: &str) -> bool {
+    ["/proc", "/sys", "/dev"].iter().any(|f| inside(path, f))
+}
+
+/// 허용한 폴더 밖이라는 오류의 code. 사용자에게 물어볼지 정할 때 본다.
+pub const OUTSIDE: &str = "outside";
+
 fn outside() -> AppError {
-    AppError::new("denied", "사용자가 허용한 폴더 밖입니다. 필요하면 사용자에게 VisualTerminal의 'AI 연결'에서 폴더를 추가해 달라고 하세요.")
+    AppError::new(OUTSIDE, "사용자가 허용한 폴더 밖입니다. 필요하면 사용자에게 VisualTerminal의 'AI 연결'에서 폴더를 추가하거나 파일 보기 범위를 바꿔 달라고 하세요.")
+}
+
+/// 어디까지 볼 수 있는지
+pub enum Scope<'a> {
+    Folders(&'a [String]),
+    /// 사용자가 이번만 허락한 실제 위치 하나
+    Only(&'a str),
+    Everywhere,
+}
+
+impl Scope<'_> {
+    fn folders(&self) -> &[String] {
+        if let Self::Folders(folders) = self { folders } else { &[] }
+    }
+
+    /// folders는 허용한 폴더의 위치들이다.
+    fn check(&self, path: &str, folders: &[String]) -> Result<()> {
+        let ok = match self {
+            Self::Folders(_) => folders.iter().any(|f| inside(path, f)),
+            Self::Only(only) => path == *only,
+            Self::Everywhere => true,
+        };
+        if !ok {
+            return Err(outside());
+        }
+        check_known(path)
+    }
+}
+
+/// 범위와 상관없이 늘 막는 곳
+fn check_known(path: &str) -> Result<()> {
+    if system(path) {
+        return Err(AppError::new("denied", SYSTEM));
+    }
+    if secret(path) {
+        return Err(AppError::new("denied", SECRET_FILE));
+    }
+    Ok(())
+}
+
+/// AI가 보려는 것
+pub struct Look<'a> {
+    pub path: &'a str,
+    /// 폴더면 안의 목록을, 아니면 파일의 offset부터 본다.
+    pub folder: bool,
+    pub offset: i64,
+}
+
+/// 본 것의 실제 위치와 AI에 보낼 글
+pub struct Seen {
+    pub real: String,
+    pub text: String,
+}
+
+pub async fn look(server: &Lease, look: &Look<'_>, scope: &Scope<'_>) -> Result<Seen> {
+    if look.folder { folder(server, look.path, scope).await } else { file(server, look.path, look.offset, scope).await }
+}
+
+/// 사용자에게 물어볼 수 있게 실제 위치를 찾는다. 볼 수 없는 것이면 묻지 않고 거절한다.
+pub async fn locate(server: &Lease, look: &Look<'_>) -> Result<String> {
+    const LOCATE: &str = r#"[ -e "$1" ] || exit 43
+if [ "$2" = folder ]; then [ -d "$1" ] || exit 44; [ -x "$1" ] || exit 45; else [ -f "$1" ] || exit 44; fi
+[ -r "$1" ] || exit 45
+readlink -z -e -- "$1""#;
+    let path = check_path(look.path, &Scope::Everywhere)?;
+    let output = read(server, LOCATE, &[&path, if look.folder { "folder" } else { "file" }]).await?;
+    opened(&output)?;
+    let real = output.stdout.strip_suffix(b"\0").and_then(|p| std::str::from_utf8(p).ok())
+        // 확인 창에서 다르게 보일 수 있는 이름은 묻지 않는다.
+        .filter(|p| tidy(p).as_deref() == Some(*p))
+        .ok_or_else(|| AppError::new("invalid", "이름에 보이지 않는 문자가 있어 보여주지 않습니다."))?;
+    check_known(real)?;
+    Ok(real.to_owned())
+}
+
+/// 계속 허용할 때 추가할 폴더. 서버 전체가 되면 없다.
+pub fn folder_of(real: &str, folder: bool) -> Option<String> {
+    check_folder(if folder { real } else { real.rsplit_once('/')?.0 }).ok()
 }
 
 /// 비밀이 든 것으로 알려진 파일이나 폴더. 이름만 보므로 모두 걸러내지는 못한다.
@@ -209,14 +305,9 @@ fn secret(path: &str) -> bool {
 }
 
 /// 서버에 묻기 전에 글자만으로 거른다. 허용한 폴더 밖에 무엇이 있는지도 알려주지 않기 위해서다.
-fn check_path(path: &str, folders: &[String]) -> Result<String> {
-    let path = check_folder(path).map_err(|_| AppError::new("invalid", "/로 시작하는 전체 경로로 요청하세요."))?;
-    if !folders.iter().any(|f| inside(&path, f)) {
-        return Err(outside());
-    }
-    if secret(&path) {
-        return Err(AppError::new("denied", SECRET_FILE));
-    }
+fn check_path(path: &str, scope: &Scope) -> Result<String> {
+    let path = tidy(path).ok_or_else(|| AppError::new("invalid", "/로 시작하는 전체 경로로 요청하세요."))?;
+    scope.check(&path, scope.folders())?;
     Ok(path)
 }
 
@@ -240,22 +331,21 @@ fn split(output: &[u8]) -> Option<(Vec<String>, String, &[u8])> {
     Some((folders, real, rest))
 }
 
-/// 연 것이 정말 허용한 폴더 안인지 확인하고 나머지 출력을 돌려준다.
-fn confirm(output: &RawOutput) -> Result<(String, &[u8])> {
+fn opened(output: &RawOutput) -> Result<()> {
     match output.status {
-        Some(0) => {}
-        Some(43) => return Err(AppError::new("not_found", "없는 파일이나 폴더입니다.")),
-        Some(44) => return Err(AppError::new("invalid", "일반 파일이 아닙니다.")),
-        Some(45) => return Err(AppError::new("denied", "접속한 계정이 읽을 권한이 없습니다.")),
-        _ => return Err(failed(format!("서버에서 읽지 못했습니다. {}", clip(output.stderr.trim(), 1000)))),
+        Some(0) => Ok(()),
+        Some(43) => Err(AppError::new("not_found", "없는 파일이나 폴더입니다.")),
+        Some(44) => Err(AppError::new("invalid", "일반 파일이 아닙니다.")),
+        Some(45) => Err(AppError::new("denied", "접속한 계정이 읽을 권한이 없습니다.")),
+        _ => Err(failed(format!("서버에서 읽지 못했습니다. {}", clip(output.stderr.trim(), 1000)))),
     }
+}
+
+/// 연 것이 정말 볼 수 있는 곳에 있는지 확인하고 나머지 출력을 돌려준다.
+fn confirm<'a>(output: &'a RawOutput, scope: &Scope) -> Result<(String, &'a [u8])> {
+    opened(output)?;
     let (folders, real, rest) = split(&output.stdout).ok_or_else(|| failed("서버의 답을 읽지 못했습니다."))?;
-    if !folders.iter().any(|f| inside(&real, f)) {
-        return Err(outside());
-    }
-    if secret(&real) {
-        return Err(AppError::new("denied", SECRET_FILE));
-    }
+    scope.check(&real, &folders)?;
     Ok((real, rest))
 }
 
@@ -263,8 +353,8 @@ const FOLDERS: &str = r#"for d; do [ -d "$d" ] && readlink -z -e -- "$d"; done
 printf '\0'
 "#;
 
-pub async fn folder(server: &Lease, path: &str, folders: &[String]) -> Result<String> {
-    let path = check_path(path, folders)?;
+async fn folder(server: &Lease, path: &str, scope: &Scope<'_>) -> Result<Seen> {
+    let path = check_path(path, scope)?;
     // 폴더 안으로 들어간 뒤 그 자리의 위치를 물어보므로, 도중에 링크를 바꿔도 다른 곳을 보여주지 않는다.
     let body = format!(
         r#"p=$1; shift
@@ -275,17 +365,18 @@ readlink -z /proc/self/cwd
 timeout 20 find . -mindepth 1 -maxdepth 1 -printf '%y%Y\t%s\t%TY-%Tm-%Td %TH:%TM\t%f\0' | head -z -n {}"#,
         MAX_ENTRIES + 1
     );
-    let args: Vec<&str> = std::iter::once(path.as_str()).chain(folders.iter().map(String::as_str)).collect();
+    let args: Vec<&str> = std::iter::once(path.as_str()).chain(scope.folders().iter().map(String::as_str)).collect();
     let output = read(server, &body, &args).await?;
-    let (real, rest) = confirm(&output)?;
-    let mut entries: Vec<_> = rest.split(|b| *b == 0).filter_map(|line| entry(&String::from_utf8_lossy(line))).collect();
+    let (real, rest) = confirm(&output, scope)?;
+    let mut entries: Vec<_> = rest.split(|b| *b == 0).filter_map(|line| entry(&real, &String::from_utf8_lossy(line))).collect();
     let partial = entries.len() > MAX_ENTRIES;
     entries.truncate(MAX_ENTRIES);
     entries.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-    Ok(json!({ "path": real, "entries": entries, "partial": partial }).to_string())
+    let text = json!({ "path": real, "entries": entries, "partial": partial }).to_string();
+    Ok(Seen { real, text })
 }
 
-fn entry(line: &str) -> Option<Value> {
+fn entry(folder: &str, line: &str) -> Option<Value> {
     let mut fields = line.splitn(4, '\t');
     let (kind, size, modified, name) = (fields.next()?, fields.next()?, fields.next()?, fields.next()?);
     let target = match kind.get(1..)? {
@@ -295,12 +386,13 @@ fn entry(line: &str) -> Option<Value> {
     };
     Some(json!({
         "name": name, "type": target, "link": kind.starts_with('l'),
-        "size_bytes": size.parse::<u64>().ok()?, "modified": modified, "blocked": secret(name),
+        "size_bytes": size.parse::<u64>().ok()?, "modified": modified,
+        "blocked": check_known(&format!("{}/{name}", folder.trim_end_matches('/'))).is_err(),
     }))
 }
 
-pub async fn file(server: &Lease, path: &str, offset: i64, folders: &[String]) -> Result<String> {
-    let path = check_path(path, folders)?;
+async fn file(server: &Lease, path: &str, offset: i64, scope: &Scope<'_>) -> Result<Seen> {
+    let path = check_path(path, scope)?;
     // 연 파일의 실제 위치를 /proc에서 읽는다. 확인한 뒤 링크를 바꿔치기해도 이미 연 파일은 바뀌지 않는다.
     let body = format!(
         r#"f=$1 o=$2; shift 2
@@ -318,9 +410,9 @@ printf '%s %s\n' "$size" "$start"
 timeout 20 tail -c +$((start + 1)) <&3 | head -c {READ}"#
     );
     let offset = offset.to_string();
-    let args: Vec<&str> = [path.as_str(), &offset].into_iter().chain(folders.iter().map(String::as_str)).collect();
+    let args: Vec<&str> = [path.as_str(), &offset].into_iter().chain(scope.folders().iter().map(String::as_str)).collect();
     let output = read(server, &body, &args).await?;
-    let (real, rest) = confirm(&output)?;
+    let (real, rest) = confirm(&output, scope)?;
     let bad = || failed("서버의 답을 읽지 못했습니다.");
     let line = rest.iter().position(|b| *b == b'\n').ok_or_else(bad)?;
     let numbers = std::str::from_utf8(&rest[..line]).ok().and_then(|l| l.split_once(' ')).ok_or_else(bad)?;
@@ -330,7 +422,8 @@ timeout 20 tail -c +$((start + 1)) <&3 | head -c {READ}"#
     if without_keys(content.clone()) != content || content.contains("PRIVATE KEY-----") {
         return Err(AppError::new("denied", SECRET_FILE));
     }
-    Ok(format!("{real} (전체 {size}바이트 중 {start}~{}바이트)\n\n{content}", start + bytes.len() as u64))
+    let text = format!("{real} (전체 {size}바이트 중 {start}~{}바이트)\n\n{content}", start + bytes.len() as u64);
+    Ok(Seen { real, text })
 }
 
 /// 중간부터 읽어 앞뒤에서 잘린 글자는 버린다.
@@ -471,13 +564,31 @@ mod tests {
     #[test]
     fn only_allowed_folders() {
         let folders = ["/srv/app".to_owned()];
-        let ok = |p: &str| check_path(p, &folders).is_ok();
+        let ok = |p: &str| check_path(p, &Scope::Folders(&folders)).is_ok();
         assert!(ok("/srv/app") && ok("/srv/app/a.txt") && ok("/srv//app/./a"));
         for bad in ["/srv/application", "/srv", "/srv/app/../x", "srv/app", "/srv/app/.env", "/srv/app/.ssh/config", "/srv/app/Server.KEY"] {
             assert!(!ok(bad), "{bad}");
         }
         assert!(check_folder("/").is_err() && check_folder("//.").is_err() && check_folder("~/a").is_err());
         assert_eq!(check_folder(" /var/www/ ").unwrap(), "/var/www");
+    }
+
+    #[test]
+    fn some_places_are_never_shown() {
+        let all = |p: &str| check_path(p, &Scope::Everywhere);
+        assert!(all("/").is_ok() && all("/etc/hosts").is_ok() && all("/devices").is_ok());
+        for bad in ["/proc/1/environ", "/sys", "//dev/./sda", "/home/a/.ssh/id_rsa", "/etc/shadow", "/opt/app/.env", "/etc/../proc/1/environ"] {
+            assert!(all(bad).is_err(), "{bad}");
+        }
+        let real = |real: &str| RawOutput { status: Some(0), stdout: format!("\0{real}\0x").into_bytes(), ..Default::default() };
+        assert!(confirm(&real("/etc/hosts"), &Scope::Everywhere).is_ok());
+        assert!(confirm(&real("/proc/1/environ"), &Scope::Everywhere).is_err());
+        // 이번만 허락한 뒤 링크를 바꾸면 열리지 않는다.
+        assert!(confirm(&real("/srv/a"), &Scope::Only("/srv/a")).is_ok());
+        assert_eq!(confirm(&real("/srv/b"), &Scope::Only("/srv/a")).unwrap_err().code, OUTSIDE);
+        assert_eq!(folder_of("/srv/a/x.txt", false).as_deref(), Some("/srv/a"));
+        assert_eq!((folder_of("/x.txt", false), folder_of("/", true)), (None, None));
+        assert!(check_folder("/proc/1").is_err());
     }
 
     #[test]
@@ -492,15 +603,16 @@ mod tests {
 
     #[test]
     fn what_was_really_opened_decides() {
+        let scope = Scope::Folders(&[]);
         let output = |real: &str| RawOutput {
             status: Some(0), stdout: format!("/mnt/real\0\0{real}\0rest").into_bytes(), ..Default::default()
         };
-        assert_eq!(confirm(&output("/mnt/real/a")).unwrap(), ("/mnt/real/a".to_owned(), &b"rest"[..]));
-        assert!(confirm(&output("/etc/passwd")).is_err());
-        assert!(confirm(&output("/mnt/real/id_rsa")).is_err());
+        assert_eq!(confirm(&output("/mnt/real/a"), &scope).unwrap(), ("/mnt/real/a".to_owned(), &b"rest"[..]));
+        assert!(confirm(&output("/etc/passwd"), &scope).is_err());
+        assert!(confirm(&output("/mnt/real/id_rsa"), &scope).is_err());
         // 허용한 폴더가 서버 전체를 가리키는 링크로 바뀌어도 열리지 않는다.
         let all = RawOutput { status: Some(0), stdout: b"/\0\0/etc/passwd\0x".to_vec(), ..Default::default() };
-        assert!(confirm(&all).is_err());
+        assert!(confirm(&all, &scope).is_err());
     }
 
     #[test]
