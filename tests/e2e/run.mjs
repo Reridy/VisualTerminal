@@ -2535,6 +2535,7 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
   const closeAi = () => click("닫기", aiSettings);
   const toggleBox = (selector) => js("document.querySelector(arguments[0]).click()", selector);
   const chooseCommands = (value) => js("const s = document.querySelector(arguments[0] + ' [name=commands]'); s.value = arguments[1]; s.dispatchEvent(new Event('change'))", aiSettings, value);
+  const chooseFiles = (value) => js("const s = document.querySelector(arguments[0] + ' [name=files]'); s.value = arguments[1]; s.dispatchEvent(new Event('change'))", aiSettings, value);
   const lastLog = () => JSON.parse(readFileSync(join(pc.data, "ai-log.json"), "utf8")).at(-1);
   let ai;
   const S = { server: "편집 서버" };
@@ -2713,6 +2714,92 @@ z = zipfile.ZipFile('evil.zip', 'w'); z.writestr('../../../탈출.txt', 'x'); z.
     assert.deepEqual(entries.filter((e) => e.blocked).map((e) => e.name), [".env"]);
     assert.deepEqual(entries.find((e) => e.name === "밖 폴더").link, true);
     assert.ok((await ai.call("list_folder", { ...S, path: `${box}/밖 폴더` })).error);
+  });
+
+  await test("AI 19·20·22·24: 허용한 폴더 밖은 물어보고, 실제 위치를 보여주고, 허락한 것만 보여준다", async () => {
+    const out = `${home}/out box`;
+    mkdirSync(out);
+    for (const name of ["a", "b", "c"]) writeFileSync(`${out}/${name}.txt`, `내용 ${name}\n`);
+    writeFileSync(`${out}/.env`, "TOKEN=1");
+    symlinkSync(`${out}/a.txt`, `${home}/링크`);
+    const read = (path) => ai.call("read_file", { ...S, path });
+    const asking = () => js("return !!document.querySelector(arguments[0])", aiAsk);
+    await openAi();
+    await chooseFiles("ask");
+    await until("저장", async () => (await servers(ai)).servers[0].files === "ask");
+    await closeAi();
+
+    // 물어볼 것도 없이 막는 것과 없는 파일은 창을 띄우지 않는다.
+    for (const [path, why] of [[`${out}/.env`, /알려진 파일/], ["/proc/self/environ", /\/proc/], [`${out}/없음`, /없는 파일/]]) {
+      const answer = await read(path);
+      assert.ok(answer.error && why.test(answer.text), `${path}: ${answer.text}`);
+    }
+    assert.ok(!(await asking()));
+
+    let call = read(`${home}/링크`);
+    await waitText(aiAsk, "이 파일을 보여 줄까요");
+    await waitText(`${aiAsk} .ai-command`, `${out}/a.txt`);
+    await waitText(aiAsk, `${home}/링크 (아래 위치를 가리키는 링크)`);
+    assert.ok(await js("return [...document.querySelectorAll(arguments[0] + ' .actions button')].slice(1).every(b => b.disabled)", aiAsk), "뜨자마자는 눌리지 않아야 한다");
+    await shot("18-ask-file");
+    await decide("거절");
+    assert.match((await call).text, /보여주지 않기로 했습니다/);
+    assert.deepEqual([lastLog().detail, lastLog().result], [`${home}/링크`, "거절"]);
+
+    call = read(`${home}/링크`);
+    await waitText(aiAsk, out);
+    await decide("이번만 보여 주기");
+    assert.match((await call).text, /내용 a/);
+    assert.deepEqual([lastLog().detail, lastLog().result], [`${home}/링크 → ${out}/a.txt`, "성공 (이번만 허용)"]);
+
+    // 확인하는 사이에 파일을 다른 곳을 가리키는 링크로 바꿔도 보여주지 않는다.
+    call = read(`${out}/c.txt`);
+    await waitText(aiAsk, `${out}/c.txt`);
+    rmSync(`${out}/c.txt`);
+    symlinkSync("/etc/passwd", `${out}/c.txt`);
+    await decide("이번만 보여 주기");
+    assert.match((await call).text, /허용한 폴더 밖/);
+
+    // 여러 파일을 한꺼번에 요청해도, 폴더를 허용하면 나머지는 다시 묻지 않는다.
+    const both = Promise.all([read(`${out}/a.txt`), read(`${out}/b.txt`)]);
+    await waitText(aiAsk, `계속 허용하면 ${out} 안의 모든`);
+    await decide("이 폴더 계속 허용");
+    const [a, b] = await both;
+    assert.ok(a.text.includes("내용 a") && b.text.includes("내용 b"), a.text + b.text);
+    assert.ok(!(await asking()));
+    assert.ok((await servers(ai)).servers[0].folders.includes(out));
+    call = ai.call("list_folder", { ...S, path: "/" });
+    await waitText(aiAsk, "이 폴더의 목록을 보여 줄까요");
+    assert.ok(!(await text(aiAsk)).includes("계속 허용"), "서버 전체는 계속 허용할 수 없다");
+    await decide("이번만 보여 주기");
+    assert.ok(!(await call).error);
+  });
+
+  await test("AI 21·22: 경고를 확인하고 켜면 모든 폴더를 묻지 않고 보지만, 비밀 파일은 계속 막는다", async () => {
+    const read = (path) => ai.call("read_file", { ...S, path });
+    await openAi();
+    await chooseFiles("all");
+    await waitText("dialog", "모든 폴더를 보여 줄까요?");
+    await click("취소", "dialog");
+    await until("되돌아감", () => js("return document.querySelector(arguments[0] + ' [name=files]').value === 'ask'", aiSettings));
+    await chooseFiles("all");
+    await waitText("dialog", "server.properties");
+    await click("모두 보여 주기", "dialog");
+    await until("저장", async () => (await servers(ai)).servers[0].files === "all");
+    await until("폴더 고르기 숨김", () => js("return !document.querySelector(arguments[0] + ' [name=folder]')", aiSettings));
+    await shot("18-files");
+    await closeAi();
+    assert.match((await read("/etc/passwd")).text, /root:/);
+    const list = (await ai.call("list_folder", { ...S, path: "/" })).text;
+    const { entries } = JSON.parse(list.slice(list.indexOf("\n")));
+    assert.ok(entries.find((e) => e.name === "proc").blocked && !entries.find((e) => e.name === "etc").blocked);
+    symlinkSync("/proc/self/environ", `${home}/환경`);
+    for (const path of ["/proc/self/environ", `${home}/환경`, `${home}/out box/.env`, "/etc/shadow"]) assert.ok((await read(path)).error, path);
+    await openAi();
+    await chooseFiles("listed");
+    await until("저장", async () => (await servers(ai)).servers[0].files === "listed");
+    await closeAi();
+    assert.match((await read("/etc/passwd")).text, /허용한 폴더 밖/);
   });
 
   await test("AI 7·8·11: 명령은 켠 서버에서만, 전체를 보여주고 확인받아 실행한다", async () => {

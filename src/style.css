@@ -406,6 +406,7 @@ dialog:is(.ai-ask, .ai-settings) { width: min(600px, calc(100vw - 32px)); }
 .ai-hosts li { display: grid; gap: 6px; padding: 10px; background: var(--raised); border-radius: 8px; }
 .ai-hosts .choice small { margin-left: auto; }
 .ai-hosts .choice { flex-wrap: wrap; }
+.ai-asked { overflow-wrap: anywhere; }
 .ai-seen { color: var(--ok); }
 .ai-away { color: var(--accent); }
 .ai-hosts li > span { font-size: 12.5px; color: var(--muted); }

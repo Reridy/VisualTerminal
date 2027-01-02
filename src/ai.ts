@@ -1,5 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
-import { api, toAppError, type AiCommands, type AiHost, type AiRequest, type AiState } from "./api";
+import { api, toAppError, type AiAnswer, type AiCommands, type AiFiles, type AiHost, type AiRequest, type AiState } from "./api";
 import { button, confirmDanger, el, notify } from "./dom";
 
 /** 확인 창이 뜨는 순간 다른 것을 누르던 손이 실행 단추를 누르지 않게 기다린다. */
@@ -10,25 +10,37 @@ const COMMANDS: Record<AiCommands, string> = {
   ask: "여기서 매번 확인",
   trust: "확인 없이 실행(AI 앱에 맡김)",
 };
+const FILES: Record<AiFiles, string> = {
+  listed: "허용한 폴더만",
+  ask: "그 밖은 여기서 매번 확인",
+  all: "모든 폴더(확인 없이)",
+};
 const ACCESS = { new: "확인을 기다림", allowed: "허용함", denied: "거절함" };
 
 const say = (title: string) => (e: unknown) => void notify(title, toAppError(e).message);
 
 /**
- * 연결이나 명령을 허락할지 묻는다. 단추를 눌러야만 허락된다.
+ * 연결이나 명령, 파일 보기를 허락할지 묻는다. 단추를 눌러야만 허락된다.
  * 닫거나 Esc를 누르면 거절이다. 요청이 사라지면 창도 저절로 닫힌다.
  */
 function ask(request: AiRequest) {
-  const { command } = request;
-  const title = command ? "이 명령을 실행할까요?" : "AI 앱의 연결을 허용할까요?";
-  const code = command && el("code", { className: "command ai-command", tabIndex: 0, ariaLabel: "실행할 명령" }, command.command);
-  const hint = el("small", { hidden: true }, "명령이 깁니다. 끝까지 내려 보면 실행할 수 있습니다.");
+  const { command, file } = request;
+  const title = command ? "이 명령을 실행할까요?"
+    : file ? (file.list ? "AI에게 이 폴더의 목록을 보여 줄까요?" : "AI에게 이 파일을 보여 줄까요?")
+    : "AI 앱의 연결을 허용할까요?";
+  const shown = command?.command ?? file?.path;
+  const code = shown === undefined ? null : el("code", { className: "command ai-command", tabIndex: 0, ariaLabel: command ? "실행할 명령" : "보여 줄 경로" }, shown);
+  const hint = el("small", { hidden: true }, command ? "명령이 깁니다. 끝까지 내려 보면 실행할 수 있습니다." : "경로가 깁니다. 끝까지 내려 보면 허용할 수 있습니다.");
   const no = button("거절", () => dialog.close());
-  const yes = button(command ? "실행" : "허용", () => {
-    allowed = true;
+  const agree = (label: string, value: AiAnswer, className: string) => button(label, () => {
+    answer = value;
     dialog.close();
-  }, "danger");
-  yes.disabled = true;
+  }, className);
+  const yes = [
+    ...(file?.folder ? [agree("이 폴더 계속 허용", "always", "")] : []),
+    agree(command ? "실행" : file ? "이번만 보여 주기" : "허용", "yes", "danger"),
+  ];
+  for (const b of yes) b.disabled = true;
   const heading = el("h2", { tabIndex: -1 }, title);
   const body = command && code
     ? [
@@ -43,21 +55,33 @@ function ask(request: AiRequest) {
           el("small", {}, "AI가 말한 이유 (사실인지 확인되지 않음)"), el("span", {}, command.reason || "이유를 말하지 않았습니다.")),
         el("small", {}, "결과는 AI 앱으로 전송됩니다. 허용한 폴더 밖의 파일도 읽거나 바꿀 수 있고, 되돌릴 수 없습니다. 경고가 없어도 안전하다는 뜻은 아닙니다."),
       ]
+    : file && code
+    ? [
+        el("dl", {},
+          el("dt", {}, "서버"), el("dd", {}, file.server),
+          el("dt", {}, "계정"), el("dd", {}, file.user),
+          el("dt", {}, "요청한 앱"), el("dd", {}, request.client),
+          ...(file.asked ? [el("dt", {}, "요청한 경로"), el("dd", { className: "ai-asked" }, `${file.asked} (아래 위치를 가리키는 링크)`)] : [])),
+        code,
+        hint,
+        el("small", {}, "허용한 폴더 밖입니다. 보여 준 내용은 AI 회사로 전송됩니다. 설정 파일에는 비밀번호가 적혀 있을 수 있습니다."),
+        ...(file.folder ? [el("small", { className: "ai-asked" }, `계속 허용하면 ${file.folder} 안의 모든 파일과 폴더를 앞으로 묻지 않고 보여 줍니다.`)] : []),
+      ]
     : [
         el("p", {}, `스스로를 '${request.client}'라고 밝힌 프로그램이 서버를 보려고 합니다.`),
         el("p", {}, "방금 AI 앱에서 서버에 관해 묻지 않았다면 거절하세요. 이름이 진짜인지는 확인할 수 없습니다."),
         el("small", {}, "이 연결이 끊길 때까지 허용합니다. 허용한 서버의 내용이 그 AI 회사로 전송됩니다."),
       ];
   const dialog = el("dialog", { className: "ai-ask" },
-    el("div", { className: "dialog-body" }, heading, ...body, el("div", { className: "actions" }, no, yes)));
+    el("div", { className: "dialog-body" }, heading, ...body, el("div", { className: "actions" }, no, ...yes)));
   dialog.setAttribute("aria-label", title);
-  let allowed = false;
+  let answer: AiAnswer = "no";
   let settled = false;
   let seen = !code;
   const update = () => {
     if (code && code.scrollTop + code.clientHeight >= code.scrollHeight - 2) seen = true;
     hint.hidden = seen;
-    yes.disabled = !settled || !seen;
+    for (const b of yes) b.disabled = !settled || !seen;
   };
   code?.addEventListener("scroll", update);
   const timer = setTimeout(() => {
@@ -72,7 +96,7 @@ function ask(request: AiRequest) {
   const done = new Promise<void>((resolve) => dialog.addEventListener("close", () => {
     clearTimeout(timer);
     dialog.remove();
-    if (!gone) void api.aiAnswer(request.id, allowed).catch(say("답을 전하지 못했습니다"));
+    if (!gone) void api.aiAnswer(request.id, answer).catch(say("답을 전하지 못했습니다"));
     resolve();
   }));
   document.body.append(dialog);
@@ -102,7 +126,7 @@ function hostItem(host: AiHost, change: (work: () => Promise<void>) => void) {
   const { grant } = host;
   const set = (next: AiHost["grant"]) => change(() => api.aiSetGrant(host.id, next));
   const see = el("input", { type: "checkbox", checked: !!grant, name: "see" });
-  see.addEventListener("change", () => set(see.checked ? { commands: "off", folders: [] } : null));
+  see.addEventListener("change", () => set(see.checked ? { commands: "off", files: "listed", folders: [] } : null));
   const item = el("li", {},
     el("label", { className: "choice" }, see, el("strong", {}, host.name), visibility(host)));
   if (!grant) return item;
@@ -122,6 +146,21 @@ function hostItem(host: AiHost, change: (work: () => Promise<void>) => void) {
     }
     set({ ...grant, commands: next });
   });
+  const files = el("select", { name: "files", ariaLabel: `${host.name} 파일 보기` },
+    ...Object.entries(FILES).map(([value, label]) => el("option", { value, disabled: host.root && value === "all" }, label)));
+  files.value = grant.files;
+  files.addEventListener("change", async () => {
+    const next = files.value as AiFiles;
+    if (next === "all" && !(await confirmDanger(
+      `${host.name}의 모든 폴더를 보여 줄까요?`,
+      "이 계정이 읽을 수 있는 파일을 AI가 묻지 않고 읽고, 그 내용이 AI 회사로 전송됩니다. 개인 키와 .env처럼 알려진 이름의 파일은 막지만, server.properties 같은 설정 파일에 적힌 비밀번호는 걸러내지 못합니다.",
+      "모두 보여 주기",
+    ))) {
+      files.value = grant.files;
+      return;
+    }
+    set({ ...grant, files: next });
+  });
   const path = el("input", { type: "text", name: "folder", placeholder: "/var/www", autocomplete: "off", spellcheck: false, ariaLabel: `${host.name}에서 보여 줄 폴더` });
   const add = el("form", { className: "row" }, path, el("button", { type: "submit" }, "폴더 추가"));
   add.addEventListener("submit", (e) => {
@@ -131,8 +170,15 @@ function hostItem(host: AiHost, change: (work: () => Promise<void>) => void) {
   item.append(
     el("label", { className: "ai-commands" }, el("span", {}, "명령 요청"), commands),
     ...(host.root ? [el("small", {}, "root로 접속하는 서버에서는 명령을 실행하지 않습니다.")] : []),
-    el("span", {}, "파일을 보여 줄 폴더"),
-    ...(grant.folders.length ? [] : [el("small", {}, "없음. 추가한 폴더 안의 파일만 AI가 읽을 수 있습니다.")]),
+    el("label", { className: "ai-commands" }, el("span", {}, "파일 보기"), files),
+  );
+  // 모두 보여 줄 때는 폴더를 고를 일이 없다. 골라 둔 폴더는 범위를 되돌리면 다시 나온다.
+  if (grant.files === "all") return item;
+  item.append(
+    el("span", {}, "묻지 않고 보여 줄 폴더"),
+    ...(grant.folders.length ? [] : [el("small", {}, grant.files === "ask"
+      ? "없음. AI가 파일을 보려 할 때마다 확인받습니다."
+      : "없음. 추가한 폴더 안의 파일만 AI가 읽을 수 있습니다.")]),
     ...grant.folders.map((folder) => {
       const drop = button("빼기", () => set({ ...grant, folders: grant.folders.filter((f) => f !== folder) }));
       drop.ariaLabel = `${folder} 빼기`;
